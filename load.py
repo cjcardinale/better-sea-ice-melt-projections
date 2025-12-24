@@ -23,6 +23,60 @@ from copy import deepcopy
 from pyproj import Geod
 from scipy.interpolate import griddata
 from dask.diagnostics import ProgressBar
+import intake_esgf
+#intake_esgf.conf.set(all_indices=True) 
+intake_esgf.conf.set(all_indices=True) 
+intake_esgf.conf.set(indices={"esgf.nci.org.au":False})
+intake_esgf.conf.set(indices={"esgf.nci.org.au":False})
+intake_esgf.conf.set(indices={"esg-dn1.nsc.liu.se":False})
+intake_esgf.conf.set(indices={"esgf.ceda.ac.uk":False})
+intake_esgf.conf.set(indices={"esgf-data.dkrz.de":False})
+intake_esgf.conf.set(indices={"esgf-node.ipsl.upmc.fr":False})
+intake_esgf.conf.set(indices={"esgf-node.ornl.gov":True})
+intake_esgf.conf.set(indices={"esgf-node.llnl.gov":False})
+intake_esgf.conf.set(indices={"ESGF2-US-1.5-Catalog":True})
+intake_esgf.conf.set(indices={"anl-dev":True})
+intake_esgf.conf.set(indices={"ornl-dev":True})
+
+intake_esgf.conf["break_on_error"] = False
+from intake_esgf import ESGFCatalog
+from intake_esgf.exceptions import NoSearchResults
+from globus_sdk.services.search.errors import SearchAPIError
+from collections import ChainMap, defaultdict  
+import cftime
+
+def _griddata(arr, xi, method: str):
+    ar1d = arr.ravel()
+    valid = np.isfinite(ar1d)
+    if valid.all():
+        return arr
+    return griddata(
+        points=tuple(x[valid] for x in xi),
+        values=ar1d[valid],
+        xi=xi,
+        method=method,
+        fill_value=np.nan,
+    ).reshape(arr.shape)
+def interpolate_na(da, dim, method="nearest", use_coordinates=True, keep_attrs=True):
+    # Create points only once.
+    if use_coordinates:
+        coords = [da.coords[d] for d in dim]
+    else:
+        coords = [np.arange(da.sizes[d]) for d in dim]
+
+    xi = tuple(x.ravel() for x in np.meshgrid(*coords, indexing="ij"))
+    arr = xr.apply_ufunc(
+        _griddata,
+        da,
+        input_core_dims=[dim],
+        output_core_dims=[dim],
+        #output_dtypes=[da.dtype],
+        dask="parallelized",
+        vectorize=False,
+        keep_attrs=keep_attrs,
+        kwargs={"xi": xi, "method": method},
+    ).transpose(*da.dims)
+    return arr
 
 dvr = DerivedVariableRegistry()
 @dvr.register(variable='sifb_d', query={'variable_id': ['sithick','sisnthick','siconc']})
@@ -46,6 +100,16 @@ def calc_freeboard2(ds):
     H_i = (ds.sivol/(ds.siconc.where(ds.siconc>0)/100)).where(lambda x:np.abs(x)<10)
     H_sn = ds.sisnthick.where(lambda x:np.abs(x)<10)
     ds['sifb_d2'] = H_i * ((rho_w - rho_i)/rho_w) - H_sn * (rho_sn/rho_w)
+    return ds
+
+@dvr.register(variable='sifb_d3', query={'variable_id': ['sithick','sisnthick']})
+def calc_freeboard(ds):
+    rho_w = 1026 #kg/m3
+    rho_i = 916 #kg/m3
+    rho_sn = 330 #kg/m3
+    H_i = ds.sithick.where(lambda x:np.abs(x)<10)
+    H_sn = ds.sisnthick.where(lambda x:np.abs(x)<10)
+    ds['sifb_d3'] = H_i * ((rho_w - rho_i)/rho_w) - H_sn * (rho_sn/rho_w)
     return ds
 
 @dvr.register(variable='rhoi', query={'variable_id': ['sithick','sisnthick','sifb','siconc']})
@@ -106,7 +170,95 @@ def add_corners(ds):
         ds3=ds3.rename({'y_vertices':'y_b','x_vertices':'x_b'}).drop_vars(['lat_bounds','lon_bounds'])
         return ds3
 
+def convert_time(ds):
+    try:
+        exp_id = ds.attrs.get("intake_esm_attrs:experiment_id") or ds.attrs.get("experiment_id")
+        table_id = ds.attrs.get("table_id")
+
+        # Apply time slicing only if it makes sense
+        if exp_id == "historical":
+            ds = ds.sel(time=slice("1850-01", "2014-12"))
+        elif exp_id == "hist-1950":
+            sds = ds.sel(time=slice("1950-01", "2014-12"))
+        elif exp_id:
+            ds = ds.sel(time=slice("2015-01", "2100-12"))
+
+        # Fix time formatting
+        if "time" in ds.coords:
+            if table_id == "SIday":
+                ds["time"] = pd.to_datetime(ds.time.dt.strftime("%Y-%m-%d").values)
+            elif table_id == "SImon":
+                ds["time"] = pd.to_datetime(ds.time.dt.strftime("%Y-%m").values)
+
+        # Drop duplicate timestamps
+        ds = ds.drop_duplicates("time", keep="first")
+        return ds
+
+    except Exception as e:
+        #print(f"[convert_time] ⚠️ Error: {e}")
+        return ds
+
+def convert_time2(ds):
+    try:
+        exp_id = ds.attrs.get("intake_esm_attrs:experiment_id") or ds.attrs.get("experiment_id")
+
+        if "time" in ds.coords:
+            time_vals = ds.time.values
+
+            # ✅ Convert time to datetime64 if needed
+            if not np.issubdtype(time_vals.dtype, np.datetime64):
+                time_vals = pd.to_datetime(time_vals)
+
+            # ✅ Infer frequency
+            inferred_freq = pd.infer_freq(time_vals[:5])  # use first few values
+
+            if inferred_freq is not None:
+                if inferred_freq.startswith("M"):  # monthly
+                    time_vals = pd.to_datetime(time_vals).to_period("M").to_timestamp()
+                elif inferred_freq.startswith("D"):  # daily
+                    time_vals = pd.to_datetime(time_vals).to_period("D").to_timestamp()
+                else:
+                    # fallback: no adjustment
+                    time_vals = pd.to_datetime(time_vals)
+
+            ds["time"] = ("time", time_vals)
+
+            # ✅ Time slicing by experiment
+            if exp_id == "historical":
+                ds = ds.sel(time=slice("1850-01", "2014-12"))
+            elif exp_id == "hist-1950":
+                ds = ds.sel(time=slice("1950-01", "2014-12"))
+            elif exp_id:
+                ds = ds.sel(time=slice("2015-01", "2100-12"))
+
+            # ✅ Drop duplicate time entries
+            ds = ds.drop_duplicates("time", keep="first")
+
+        return ds
+
+    except Exception as e:
+        #print(f"[convert_time] ⚠️ Error: {e}")
+        return ds
+
+
+def update_member_id(ds):
+    if 'variant_label' in ds.variables:
+        ds=ds.rename({'variant_label':'member_id'})
+    elif 'variant_label' in ds.attrs and 'member_id' not in ds.variables:
+        ds=ds.expand_dims({'member_id':[ds.attrs['variant_label']]})
+    if 'sub_experiment_id' in ds.variables:
+        ds = ds.isel(sub_experiment_id=0).drop_vars('sub_experiment_id')
+    ds['member_id'] = (ds.attrs['source_id']+'_') + ds.member_id.astype('object')
+    ds['member_id'] = ds.member_id.astype('<U25')
+    ds = ds.expand_dims({'experiment_id':[ds.attrs['experiment_id']]})
+    ds['experiment_id'] = ds.experiment_id.astype('<U10')
+    return ds
+
+def set_chunks(ds,time_chunks):
+    return ds.chunk(chunks={'time': time_chunks})
+
 def complete_preprocessing(ds):
+    #ds = ds.copy()
     if 'lat' in ds.coords and 'latitude' in ds.coords and 'y' not in ds.coords:
         ds=ds.rename({'lat':'y','lon':'x'}).drop_vars(['lon_bnds','lat_bnds'], errors="ignore")
     ds = rename_cmip6(ds)
@@ -115,7 +267,9 @@ def complete_preprocessing(ds):
     if 'x' in ds.variables or 'lon' in ds.variables:
         ds = broadcast_lonlat(ds)
         ds = correct_lon(ds)
+        #ds = parse_lon_lat_bounds(ds)
         ds = sort_vertex_order(ds)
+    #ds = correct_units(ds)
     try:
         ds = maybe_convert_bounds_to_vertex(ds)
     except Exception as error:
@@ -136,68 +290,12 @@ def complete_preprocessing(ds):
                 lat_corners = cfxr.bounds_to_vertices(ds.lat_bounds.chunk(dict(vertex=-1,y=-1,x=-1)), "vertex", order=None)
             ds=ds.assign_coords(lon_b=lon_corners, lat_b=lat_corners)
             ds=ds.rename({'y_vertices':'y_b','x_vertices':'x_b'})
+            
     return ds
-
-def convert_time(ds):
-    if 'intake_esm_attrs:experiment_id' in ds.attrs:
-        if ds.attrs['intake_esm_attrs:experiment_id'] == 'historical':
-            ds = ds.sel(time=slice('1850-01','2014-12'))
-        else:
-            ds = ds.sel(time=slice('2015-01','2100-12'))
-    elif 'experiment_id' in ds.attrs:
-        if ds.attrs['experiment_id'] == 'historical':
-            ds = ds.sel(time=slice('1850-01','2014-12'))
-        else:
-            ds = ds.sel(time=slice('2015-01','2100-12'))
-    try:
-        if 'table_id' in ds.attrs:
-            if ds.attrs['table_id'] == 'SIday':
-                ds['time'] = pd.DatetimeIndex(ds.time.dt.strftime('%Y-%m-%d').values)
-                #ds = ds.resample(time='1MS').mean()
-            if ds.attrs['table_id'] == 'SImon':
-                ds['time'] = pd.DatetimeIndex(ds.time.dt.strftime('%Y-%m').values)
-            return ds.drop_duplicates('time', keep='first')
-    except AttributeError:
-        return ds
-
-def update_member_id(ds):
-    if 'variant_label' in ds.variables:
-        ds=ds.rename({'variant_label':'member_id'})
-    elif 'variant_label' in ds.attrs and 'member_id' not in ds.variables:
-        ds=ds.expand_dims({'member_id':[ds.attrs['variant_label']]})
-    if 'sub_experiment_id' in ds.variables:
-        ds = ds.isel(sub_experiment_id=0).drop_vars('sub_experiment_id')
-    ds['member_id'] = (ds.attrs['source_id']+'_') + ds.member_id.astype('object')
-    ds['member_id'] = ds.member_id.astype('<U25')
-    ds = ds.expand_dims({'experiment_id':[ds.attrs['experiment_id']]})
-    ds['experiment_id'] = ds.experiment_id.astype('<U10')
-    return ds
-
-def set_chunks(ds):
-    return ds.chunk(chunks={'time': 200})
-
-def postprocessing(ds):
-    ds = ds.copy()
-    if 'time' in ds.variables:
-        ds = convert_time(ds)
-        ds = update_member_id(ds)
-        ds = set_chunks(ds)
-        ds = ds.drop_vars(['area','sector'],errors='ignore')
-        try:
-            if ds[next(iter(ds.data_vars.dtypes))].units =='1e3 km3':
-                if ds[next(iter(ds.data_vars.dtypes))].max() > 1000:
-                    ds = ds/1000.
-                if ds[next(iter(ds.data_vars.dtypes))].max() > 1e8:
-                    ds = ds/1e9
-                if 'y' in ds.dims:
-                    ds = ds.max(['x','y'])
-        except Exception as error:         
-            pass
-    return ds 
 
 #load data from opendap url, needed to be in a function for list comprehension to work with try/except
 def open_ds(file,chunks):
-    try:
+    try: 
         ds = xr.open_dataset(file.opendap_url, chunks={'time': chunks})
         ds = complete_preprocessing(ds)
         return ds
@@ -224,13 +322,391 @@ def calc_areacello(ds):
         dask='allowed',
         output_dtypes=[float])
     area = area.fillna(area.min())
+    #ds['areacello']=area
+    #ds = ds.assign_coords({'areacello':area})
     area['areacello']=area
     return area
 
+def require_all(sub_df,exp,var):
+    """
+    This function checks if every (`source_id`, `member_id`) combination
+    has data for ALL required (`experiment_id`, `variable_id`) pairs.
+    """
+    if type(exp)==str:
+        exp = [exp]
+    if type(var)==str:
+        var = [var]
+    # Check if all required experiment-variable combinations exist for this `source_id`, `member_id`
+    for e in exp:
+        for v in var:
+            if not ((sub_df["experiment_id"] == e) & (sub_df["variable_id"] == v)).any():
+                return False  # Missing required data → Remove this `source_id`, `member_id`
+    
+    return True  # Keep this `source_id`, `member_id`
+
+def filter_missing(sub_df,missing):
+    """
+    This function keeps only rows where (source_id, member_id, experiment_id)
+    exist in df_missing.
+    """
+    merged = sub_df.merge(missing, on=["source_id", "member_id", "experiment_id"], how="inner")
+    return not merged.empty
+
+from typing import Optional, Dict, Callable
+from itertools import chain
+from pathlib import Path
+
+import re
+from datetime import datetime
+
+def extract_time_range_from_url(url):
+    # Try 8-digit dates first (YYYYMMDD)
+    match = re.search(r"(\d{8})-(\d{8})", url)
+    if match:
+        start = datetime.strptime(match.group(1), "%Y%m%d")
+        end = datetime.strptime(match.group(2), "%Y%m%d")
+        return start, end
+
+    # Then try 6-digit dates (YYYYMM)
+    match = re.search(r"(\d{6})-(\d{6})", url)
+    if match:
+        start = datetime.strptime(match.group(1), "%Y%m")
+        end = datetime.strptime(match.group(2), "%Y%m")
+        return start, end
+
+    # Fallback if no match
+    return None, None
+    
+def is_time_range_incomplete(url, experiment_id):
+    start, end = extract_time_range_from_url(url)
+    if not start or not end:
+        return True  # Can't determine, assume incomplete
+    
+    if experiment_id in ["ssp126","ssp245","ssp585"]:
+        expected_start = datetime(2015, 1, 16)
+        expected_end = datetime(2100, 12, 1)
+    elif experiment_id == "historical":
+        expected_start = datetime(1850, 1, 16)
+        expected_end = datetime(2014, 12, 1)
+    else:
+        # Add other experiment_id ranges as needed
+        return False
+
+    return start > expected_start or end < expected_end
+
+def load_from_catalog(
+    catalog,
+    chunks: Optional[Dict[str, int]] = {'time': 200},
+    prefer_opendap: bool = True,
+    preprocess: Optional[Callable] = None,
+    postprocess: Optional[Callable] = None,
+    parallel: bool = True,
+    engine: Optional[str] = None,
+    drop_variables: Optional[list] = None,
+    combine: str = 'by_coords',
+    concat_dim: Optional[str] = None,
+    combine_by_coords_kwargs: Optional[Dict] = None,
+    combine_method: str = 'mfdataset',  # or 'manual'
+    max_files: Optional[int] = None,
+    verbose: bool = True,
+    esgf_url = None,
+    **kwargs
+) -> Optional[xr.Dataset]:
+    """
+    Load a dataset from intake-esgf/intake-esm using to_path_dict with retry + fallback logic.
+
+    Returns
+    -------
+    xr.Dataset or None
+    """
+    try:
+        # Get paths
+        while True:
+            try:
+                path_dict = catalog.to_path_dict(prefer_streaming=True,quiet=True)
+                break
+            except KeyError as e:
+                missing_key = str(e).strip("'")
+                #print(f"❌ Missing dataset key: {missing_key}")
+    
+                # Extract member_id from the missing key
+                match = re.search(r"\.(r\d+i\d+p\d+f\d+)\.", missing_key)
+                if match:
+                    member_id = match.group(1)
+                    #print(f"⚠️ Removing member_id: {member_id}")
+                    catalog.df = catalog.df[catalog.df["member_id"] != member_id]
+                else:
+                    print("⚠️ Could not extract member_id")
+                    #catalog.df = catalog.df[catalog.df["key"] != missing_key]
+            except AssertionError as e:
+                #path_dict = catalog.to_path_dict(prefer_streaming=False,quiet=True)
+                print(e)
+                break
+            except Exception as e:
+                #path_dict = catalog.to_path_dict(prefer_streaming=False,quiet=True)
+                print(e)
+                break
+        #path_dict = catalog.to_path_dict(prefer_streaming=prefer_opendap,quiet=True)
+        urls = list(chain.from_iterable(path_dict.values()))
+        urls = [str(u) if isinstance(u, Path) else u for u in urls]
+        urls = [url.replace(".html", "") for url in urls]
+        urls = list(dict.fromkeys(urls))
+        # Track URLs cleanly
+        final_urls = list(urls)
+        #print(final_urls)
+        
+        #if "member_id" in catalog.df.columns and len(urls) == catalog.df["member_id"].nunique():
+        if "member_id" in catalog.df.columns:
+            url_to_member = dict(zip(urls, catalog.df["member_id"].values))
+            url_to_variable = dict(zip(urls, catalog.df["variable_id"].values))
+
+            seen_member_ids = set()
+            filtered_urls = [u for u in urls if ".esgf" not in u and 'SImon' not in u]
+            #filtered_urls = [u for u in urls if ".esgf" not in u]
+            for url in filtered_urls:
+                member_id = url_to_member.get(url)
+                variable_id = url_to_variable.get(url)
+
+                #if member_id in seen_member_ids:
+                #    continue  # ✅ Skip repeat member_id
+
+                seen_member_ids.add(member_id)
+        
+                if is_time_range_incomplete(url, catalog.last_search["experiment_id"][0]):
+                    base_prefix = url.rsplit("/", 1)[0]
+                    print(f"⚠️ Incomplete time coverage detected for {member_id} ({variable_id}): {url}")
+                    
+                    try:
+                        # Fallback to pyesgf
+                        #conn = SearchConnection(esgf_url, distrib=False)
+                        try:
+                            #print(esgf_url)
+                            conn = SearchConnection(esgf_url, distrib=True)
+                        except Exception as e:
+                            print(f"Error creating SearchConnection: {e}")
+                
+                        # Sanitize last_search for pyesgf
+                        pyesgf_query = {
+                            k: v[0] if isinstance(v, (list, tuple)) else v
+                            for k, v in catalog.last_search.items()
+                            if v is not None and isinstance(k, str)
+                        }
+                        pyesgf_query["member_id"] = member_id
+                        pyesgf_query["variable_id"] = variable_id
+                        pyesgf_query["type"] = "File"
+                    except Exception as e:
+                        print(e) 
+        
+                    ctx = conn.new_context(**pyesgf_query, replica=None)
+                    ds_results = ctx.search()
+        
+                    file_results = []
+                    for ds_result in ds_results:
+                        try:
+                            file_ctx = ds_result.file_context()
+                            files = list(file_ctx.search())
+                            file_results.extend(files)
+                        except Exception as e:
+                            print(f"⚠️ Skipping dataset for {member_id}: {e}")
+
+                    all_urls = [
+                        f.opendap_url for f in file_results if f.opendap_url 
+                    ]
+                    #print(all_urls)
+
+                    #skip_prefix = ["http://esgf-data03.diasjp.net"]
+                    #if base_prefix not in skip_prefix:
+                    #    new_urls = [
+                    #        f.opendap_url for f in file_results
+                    #        if f.opendap_url and f.opendap_url.startswith(base_prefix)
+                    #    ]
+                    
+                    #if not new_urls:
+                    #    fallback_prefix = "https://esgf-data1.llnl.gov"
+                    #    new_urls = [
+                    #        f.opendap_url for f in file_results
+                    #        if f.opendap_url and f.opendap_url.startswith(fallback_prefix)
+                    #    ]
+                        
+                    #if len(new_urls) == 0:
+                    #    new_urls = [f.opendap_url for f in file_results if f.opendap_url]
+        
+                    # ✅ Append only new URLs
+                    before = len(final_urls)
+                    #final_urls.extend(u for u in new_urls if u not in final_urls)
+                    final_urls.extend(u for u in all_urls if u not in final_urls)
+                    added = len(final_urls) - before
+                    #print(f"🔁 Added {added} fallback URLs for {member_id}")
+        
+        # Use the full list of URLs
+        urls = final_urls
+        #urls = [url for url in urls if not any(url.startswith(prefix) for prefix in skip_prefix)]
+    
+        if not urls:
+            #print("No valid dataset paths found in catalog.")
+            return None
+
+        if max_files:
+            urls = urls[:max_files]
+        
+        variant_pat = re.compile(r'_(r\d+i\d+p\d+f\d+)_')
+        ym_pat = re.compile(r'_(\d{6})-\d{6}')
+        
+        def get_variant(fname):
+            m = variant_pat.search(fname)
+            return m.group(1) if m else "unknown"
+        
+        def get_variable(fname):
+            base = os.path.basename(fname)
+            return base.split('_')[0]  
+    
+        def start_ym(fname: str) -> int:
+            m = ym_pat.search(fname)
+            return int(m.group(1)) if m else 999999
+
+        #def start_ym(fname):
+        #    """
+        #    Extract the start year-month from a filename or path like:
+        #    sithick_SImon_Model_ssp245_r5i1p1f1_gn_201601-201612.nc
+        #    Returns an integer like 201601 for sorting.
+        #    """
+        #    base = os.path.basename(fname)
+        #    match = re.search(r'_(\d{6})-\d{6}', base)
+        #    if match:
+        #        return int(match.group(1))
+        #    else:
+        #        return float('inf')  # Push malformed or missing-date files to the end 
+            
+        first_url = urls[0]
+
+        # ✅ Zarr case
+        if first_url.endswith('.zarr') or 'zarr' in first_url:
+            ds = xr.open_zarr(first_url, chunks=chunks, **kwargs)
+            if preprocess:
+                ds = preprocess(ds)
+            if postprocess:
+                ds = postprocess(ds)
+            datasets.append(ds)
+            return datasets
+
+        # ✅ OPeNDAP or NetCDF
+        if combine_method == 'manual':
+            if verbose:
+                print(f"Opening {len(urls)} ESGF files manually")
+
+            grouped = defaultdict(list)
+            for f in urls:
+                grouped[get_variant(f)].append(f)
+            
+            # keep track of failures
+            datasets, failed = [], []
+            
+            for variant, variant_urls in sorted(grouped.items()):
+            
+                # ---- group those urls by variable name
+                by_var = defaultdict(list)
+                for u in variant_urls:
+                    by_var[get_variable(u)].append(u)
+            
+                var_dsets = []
+            
+                for var, var_urls in sorted(by_var.items()):
+                    var_urls = sorted(var_urls, key=start_ym)
+            
+                    time_dsets = []
+                    for url in var_urls:
+                        try:
+                            ds = xr.open_dataset(
+                                url,
+                                engine=engine,
+                                drop_variables=drop_variables,
+                                chunks=chunks,
+                                decode_cf=True,
+                                use_cftime=True,
+                                **kwargs,
+                            )
+                            if preprocess:
+                                ds = preprocess(ds)
+                            if postprocess:
+                                ds = postprocess(ds)
+                            time_dsets.append(ds)
+                        except Exception as e:
+                            failed.append(url)
+                            if verbose:
+                                print(f"Failed to open {url}\n{type(e).__name__}: {e}")
+            
+                    if not time_dsets:                   # nothing opened for this variable
+                        continue
+            
+                    # concat all time-chunks for this variable
+                    var_cat = xr.concat(
+                        time_dsets,
+                        dim="time",
+                        coords="minimal",
+                        data_vars="minimal",
+                        compat="override",
+                        combine_attrs="override",
+                    )
+                    var_dsets.append(var_cat)
+            
+                if not var_dsets:                        # nothing opened for this member
+                    continue
+            
+                # --------------------------------------------------------------
+                # 4.  merge the different variables for this member
+                # --------------------------------------------------------------
+                merged = xr.merge(var_dsets, compat="override")
+            
+                datasets.append(merged)
+            
+            # ------------------------------------------------------------------
+            # 5.  done – `datasets` is a list, one Dataset per member_id
+            # ------------------------------------------------------------------
+            if not datasets:
+                return None
+            
+            return datasets            # caller can concat/merge further if desired
+        
+        else:
+            raise ValueError(f"Unknown combine_method: {combine_method}")
+
+    except Exception as e:
+        try:
+            ds_dict = catalog.to_dataset_dict(prefer_streaming=prefer_opendap,quiet=True,add_measures=False)
+            
+            if preprocess:
+                datasets = list(map(preprocess,ds_dict.values()))
+            
+            if postprocess:
+                datasets = list(map(postprocess,datasets))
+            
+            if not datasets:
+                #print("All files failed to open.")
+                return None
+                
+            return datasets
+            
+        except Exception as e:
+            return None
+
+def load_first_valid_entry(catalog):
+    catalog.remove_ensembles()
+    path_dict = catalog.to_path_dict(prefer_streaming=True,quiet=True)
+    urls = list(chain.from_iterable(path_dict.values()))
+    urls = [str(u) for u in urls]  # ensure string type
+    urls = [u.replace(".html", "") for u in urls]
+    try:
+        for url in urls:
+            ds = xr.open_dataset(url)
+            return ds
+    except Exception as e:
+        pass
+
+
 class CMIP6():
-    def __init__(self, variable, experiment_id, compare_exp=None, source_id='all', sector_mean=None,sector_sum=None, members=None,load_from_cloud=True,time_chunks=200,
-                 grid_label=['gn'], new_grid=None, method='conservative_normed',client=False,sic_mask=None,verbose=False,skip_sids=None,table_id=None,distrib=True,
-                esgf_url='https://esgf-node.llnl.gov/esg-search',
+    def __init__(self, variable, experiment_id, compare_exp=None, source_id='all', sector_mean=None,sector_sum=None, members=None,time_chunks=None,
+                 grid_label=['gn'], new_grid=None, method='conservative_normed',client=False,sic_mask=None,verbose=False,skip_sids=None,table_id=None,
+                 esgf_url='https://esgf-node.llnl.gov/esg-search',
                  cat_url="https://cmip6-pds.s3.amazonaws.com/pangeo-cmip6.json",
                  cat_url2="https://storage.googleapis.com/cmip6/cmip6-pgf-ingestion-test/catalog/catalog.json"):
         self.variable = variable
@@ -259,26 +735,30 @@ class CMIP6():
             self.experiment_id = [self.experiment_id]
         if type(self.source_id)==str:
             self.source_id = [self.source_id]
-        self.chunks = time_chunks
         self.tid = table_id
-        self.load_from_cloud = load_from_cloud
-        if self.variable in ['sia','sit','sit_d','siv','snt','sifb','sifb_d','sifb_d2','sic','rhoi','rhoi2'] and self.tid is None:
+        #self.load_from_cloud = load_from_cloud
+        if self.variable in ['sia','sit','sit_d','sivolume','snt','sifb','sifb_d','sifb_d2','sifb_d3','sic','rhoi','rhoi2'] and self.tid is None:
             self.tid = 'SImon'
         if self.variable in ['tas','ts'] and self.tid is None:
             self.tid = 'Amon'
         if self.variable in ['tos'] and self.tid is None:
             self.tid = 'Omon'
+        if time_chunks == None:
+            if self.tid in ['SImon','Amon','Omon']:
+                self.chunks = 200
+            if self.tid=='SIday':
+                self.chunks = 50
+        if time_chunks != None:
+            self.chunks = time_chunks
 
         self.col = intake.open_esm_datastore(cat_url,registry=dvr)
         self.col2 = intake.open_esm_datastore(cat_url2,registry=dvr)
-        conn = SearchConnection(esgf_url, distrib=distrib)
-        self.col_esgf = conn.new_context(
-            facets='source_id,experiment_id,variable_id,table_id,grid_label,member_id',
-            project='CMIP6',replica=None)
+        self.esgf_url = esgf_url
+        self.col_esgf = ESGFCatalog()
             
     def _get_cat(self,vids,tid,grid,detailed=False):
-        ####we don't really need to reduce source ids at this point unless it is computationally expensive
-        ####we can search for where members/source_ids match after data is loaded
+        #we don't really need to reduce source ids at this point unless it is computationally expensive
+        #we can search for where members/source_ids match after data is loaded
         if self.compare_exp==None:
             args = {'experiment_id':self.experiment_id,'table_id':tid,'grid_label':[],'source_id':[]}
         else:
@@ -295,9 +775,10 @@ class CMIP6():
         cat_tgt = c.search(**args,variable_id=vids['tgt'],require_all_on=['source_id','member_id']).search(experiment_id=self.experiment_id)
         cat_awgt = c.search(**args,variable_id=vids['awgt'],require_all_on=['source_id','member_id']).search(experiment_id=self.experiment_id)
         cat_aswgt = c.search(**args,variable_id=vids['aswgt'],require_all_on=['source_id','member_id']).search(experiment_id=self.experiment_id)
-        ####need to add siconc here because sit needs to be converted in 'TaiESM1' by dividing by siconc twice
-        ####but I just want to add siconc for 'TaiESM1' only (no need to load siconc for all models if sic_mask==None)
+        #need to add siconc here because sit needs to be converted in 'TaiESM1' by dividing by siconc twice
+        #but I just want to add siconc for 'TaiESM1' only (no need to load siconc for all models if sic_mask==None)
         if self.sic_mask==None and self.variable in ['sit'] and (self.source_id[0] in ['all','TaiESM1'] or 'TaiESM1' in self.source_id):
+            #args['source_id']=['TaiESM1']
             vids2 = deepcopy(vids)
             [vids2[list(vids2.keys())[x]].append('siconc') for x in [0,1,2] if vids2[list(vids2.keys())[x]][0] is not None]
             cat_tgt2 = c.search(**args,variable_id=vids2['tgt'],require_all_on=['source_id','member_id']).search(experiment_id=self.experiment_id,source_id='TaiESM1')
@@ -311,7 +792,7 @@ class CMIP6():
             cat_aswgt.esmcat._df = df_aswgt
         cat = {'tgt':cat_tgt,'awgt':cat_awgt,'aswgt':cat_aswgt}
 
-        if self.variable in ['sifb_d','sifb_d2','sit_d','rhoi','rhoi2']:
+        if self.variable in ['sifb_d','sifb_d2','sifb_d3','sit_d','rhoi','rhoi2']:
             if vids['tgt'][0]!=None:
                 vids_tgt_esgf = dvr[self.variable].query['variable_id']
             else:
@@ -324,37 +805,75 @@ class CMIP6():
         else: 
             vids_tgt_esgf = vids['tgt']
             vids_awgt_esgf = vids['awgt']
-        
-        cat_esgf_tgt = self.col_esgf.constrain(**args,variable_id=vids_tgt_esgf
-                                          #,from_timestamp="1850-01-01T00:00:00Z"
-                                           #    , to_timestamp="2100-12-31T23:59:59Z"
-                                              ).constrain(experiment_id=self.experiment_id)
-        cat_esgf_awgt = self.col_esgf.constrain(**args,variable_id=vids_awgt_esgf
-                                          #,from_timestamp="1850-01-01T00:00:00Z"
-                                            #    , to_timestamp="2100-12-31T23:59:59Z"
-                                               ).constrain(experiment_id=self.experiment_id)
-        cat_esgf_aswgt = self.col_esgf.constrain(**args,variable_id=vids['aswgt']
-                                           #,from_timestamp="1850-01-01T00:00:00Z"
-                                            #     , to_timestamp="2100-12-31T23:59:59Z"
-                                                ).constrain(experiment_id=self.experiment_id)
-        ####need to make another esgf catalog without any source ids since I cannot further constrain the catalog by source_id
-        #####when already constrained by source_id
-        if 'source_id' in args:
-            del args['source_id']
-        cat_esgf_tgt2 = self.col_esgf.constrain(**args,variable_id=vids_tgt_esgf
-                                          #,from_timestamp="1850-01-01T00:00:00Z"
-                                           #     , to_timestamp="2100-12-31T23:59:59Z"
-                                               ).constrain(experiment_id=self.experiment_id)
-        cat_esgf_awgt2 = self.col_esgf.constrain(**args,variable_id=vids_awgt_esgf
-                                           #,from_timestamp="1850-01-01T00:00:00Z"
-                                           #      , to_timestamp="2100-12-31T23:59:59Z"
-                                                ).constrain(experiment_id=self.experiment_id)
-        cat_esgf_aswgt2 = self.col_esgf.constrain(**args,variable_id=vids['aswgt']
-                                            #,from_timestamp="1850-01-01T00:00:00Z"
-                                            #      , to_timestamp="2100-12-31T23:59:59Z"
-                                                 ).constrain(experiment_id=self.experiment_id)
-        cat_esgf = {'tgt':cat_esgf_tgt,'awgt':cat_esgf_awgt,'aswgt':cat_esgf_aswgt,
-                   'tgt2':cat_esgf_tgt2,'awgt2':cat_esgf_awgt2,'aswgt2':cat_esgf_aswgt2}
+
+        ##remove_incomplete(complete=require_all) has the same functionality of require_all_on=['source_id','member_id']
+        ##it would take too much effort to make this work with compare_exp, so I think I will remove it as an argument–
+        ##I don't make use of it anyway!
+        try:
+            cat_esgf_tgt = ESGFCatalog().search(**args,variable_id=vids_tgt_esgf,quiet=True).remove_incomplete(
+                complete=lambda sub_df: require_all(sub_df, exp=self.experiment_id, var=vids_tgt_esgf))
+        except (NoSearchResults, SearchAPIError) as e:
+            cat_esgf_tgt = ESGFCatalog().search(
+                experiment_id='historical',source_id='CESM2',variable_id='siconc',quiet=True).remove_incomplete(
+                complete=lambda sub_df: require_all(sub_df, exp='ssp245', var=vids_tgt_esgf))
+        try:
+            cat_esgf_awgt = ESGFCatalog().search(**args,variable_id=vids_awgt_esgf,quiet=True).remove_incomplete(
+                complete=lambda sub_df: require_all(sub_df, exp=self.experiment_id, var=vids_awgt_esgf))
+        except (NoSearchResults, SearchAPIError) as e:
+            cat_esgf_awgt = ESGFCatalog().search(
+                experiment_id='historical',source_id='CESM2',variable_id='siconc',quiet=True).remove_incomplete(
+                complete=lambda sub_df: require_all(sub_df, exp='ssp245', var=vids_tgt_esgf))
+        try:
+            cat_esgf_aswgt = ESGFCatalog().search(**args,variable_id=vids['aswgt'],quiet=True).remove_incomplete(
+                complete=lambda sub_df: require_all(sub_df, exp=self.experiment_id, var=vids['aswgt']))
+        except (NoSearchResults, SearchAPIError) as e:
+            cat_esgf_aswgt = ESGFCatalog().search(
+                experiment_id='historical',source_id='CESM2',variable_id='siconc',quiet=True).remove_incomplete(
+                complete=lambda sub_df: require_all(sub_df, exp='ssp245', var=vids_tgt_esgf))
+            
+        cat_esgf = {'tgt':cat_esgf_tgt,'awgt':cat_esgf_awgt,'aswgt':cat_esgf_aswgt}
+
+        if vids['awgt'][0]!=None:
+            df = pd.concat([cat['tgt'].df,cat['awgt'].df]).drop_duplicates(
+                subset=['source_id','member_id','experiment_id'],keep='first').reset_index(drop=True)
+            df = df[df['variable_id']==vids['awgt'][0]]
+            cat['awgt'].esmcat._df = df
+            if vids['aswgt'][0]!=None:
+                df1 = pd.concat([cat['tgt'].df,cat['awgt'].df,cat['aswgt'].search(variable_id='siconc').df]).drop_duplicates(
+                        subset=['source_id','member_id','experiment_id'],keep='first').reset_index(drop=True)
+                df2 = pd.concat([cat['tgt'].df,cat['awgt'].df,cat['aswgt'].search(variable_id=vids['aswgt'][0]).df]).drop_duplicates(
+                        subset=['source_id','member_id','experiment_id'],keep='first').reset_index(drop=True)
+                df1 = df1[df1['variable_id']=='siconc']
+                df2 = df2[df2['variable_id']==vids['aswgt'][0]]
+                cat['aswgt'].esmcat._df = pd.concat([df1,df2]).reset_index(drop=True)
+
+        cloud_filtered = pd.concat([cat['tgt'].df,cat['awgt'].df,cat['aswgt'].df]).drop_duplicates(
+                        subset=['source_id','member_id','experiment_id'],keep='first').reset_index(drop=True).drop(
+            columns=['zstore', 'dcpp_init_year', 'activity_id', 'version','variable_id','institution_id'], errors='ignore')
+        esgf_filtered = pd.concat([cat_esgf['tgt'].df,cat_esgf['awgt'].df,cat_esgf['aswgt'].df]).drop_duplicates(
+                        subset=['source_id','member_id','experiment_id'],keep='first').reset_index(drop=True).drop(
+            columns=['project','mip_era','activity_drs','id','version','variable_id','institution_id'], errors='ignore')
+        esgf_tgt_filtered = cat_esgf['tgt'].df.drop_duplicates(
+                        subset=['source_id','member_id','experiment_id'],keep='first').reset_index(drop=True).drop(
+            columns=['project','mip_era','activity_drs','id','version','variable_id','institution_id'], errors='ignore')
+        esgf_awgt_filtered = cat_esgf['awgt'].df.drop_duplicates(
+                        subset=['source_id','member_id','experiment_id'],keep='first').reset_index(drop=True).drop(
+            columns=['project','mip_era','activity_drs','id','version','variable_id','institution_id'], errors='ignore')
+        esgf_aswgt_filtered = cat_esgf['aswgt'].df.drop_duplicates(
+                        subset=['source_id','member_id','experiment_id'],keep='first').reset_index(drop=True).drop(
+            columns=['project','mip_era','activity_drs','id','version','variable_id','institution_id'], errors='ignore')
+
+        missing_tgt = esgf_filtered.merge(cloud_filtered, 
+                                      on=['source_id', 'member_id', 'experiment_id', 'grid_label', 'table_id'], 
+                                      how='left', 
+                                      indicator=True).query('_merge == "left_only"').drop('_merge', axis=1)
+        missing_awgt = missing_tgt.merge(esgf_tgt_filtered, how='left', indicator=True).query('_merge == "left_only"').drop('_merge', axis=1)
+        missing_aswgt = missing_awgt.merge(esgf_awgt_filtered, how='left', indicator=True).query('_merge == "left_only"').drop('_merge', axis=1)
+                                                                                                                               
+        cat_esgf['tgt'].remove_incomplete(complete=lambda sub_df: filter_missing(sub_df, missing=missing_tgt))
+        cat_esgf['awgt'].remove_incomplete(complete=lambda sub_df: filter_missing(sub_df, missing=missing_awgt))
+        cat_esgf['aswgt'].remove_incomplete(complete=lambda sub_df: filter_missing(sub_df, missing=missing_aswgt))
+
         return cat,cat_esgf
     
     def _get_vids(self):
@@ -366,16 +885,16 @@ class CMIP6():
             if self.variable=='sia' and self.sector_sum=='SH':
                 vids = {'tgt':['siareas'],'awgt':['siconc'],'aswgt':[None]}
 
-            if self.variable=='siv' and self.sector_sum=='NH':
+            if self.variable=='sivolume' and self.sector_sum=='NH':
                 vids = {'tgt':['sivoln'],'awgt':['sivol'],'aswgt':['sithick','siconc']}
-            if self.variable=='siv' and self.sector_sum=='SH':
+            if self.variable=='sivolume' and self.sector_sum=='SH':
                 vids = {'tgt':['sivols'],'awgt':['sivol'],'aswgt':['sithick','siconc']}
-            if self.variable=='siv' and (self.sector_sum=='Inner_Arctic' or isinstance(self.sector_sum, dict)):
+            if self.variable=='sivolume' and (self.sector_sum=='Inner_Arctic' or isinstance(self.sector_sum, dict)):
                 vids = {'tgt':[None],'awgt':['sivol'],'aswgt':['sithick','siconc']}
                 
             if self.variable=='sic' and (isinstance(self.new_grid,xr.Dataset) or self.new_grid==None):
                 vids = {'tgt':['siconc'],'awgt':[None],'aswgt':[None]}
-            if self.variable=='sic' and self.sector_mean!=None:
+            if self.variable=='sic' and self.sector_sum!=None:
                 vids = {'tgt':[None],'awgt':['siconc'],'aswgt':[None]}
 
             if self.variable=='sit' and (isinstance(self.new_grid,xr.Dataset) or self.new_grid==None):
@@ -388,12 +907,12 @@ class CMIP6():
             if self.variable=='snt' and self.sector_mean!=None:
                 vids = {'tgt':[None],'awgt':['sisnthick'],'aswgt':[None]}
 
-            if self.variable not in ['sia','siv','sic','sit','snt'] and (isinstance(self.new_grid,xr.Dataset) or self.new_grid==None):
+            if self.variable not in ['sia','sivolume','sic','sit','snt'] and (isinstance(self.new_grid,xr.Dataset) or self.new_grid==None):
                 vids = {'tgt':[self.variable],'awgt':[None],'aswgt':[None]}
-            if self.variable not in ['sia','siv','sic','sit','snt'] and self.sector_mean!=None:
+            if self.variable not in ['sia','sivolume','sic','sit','snt'] and self.sector_mean!=None:
                 vids = {'tgt':[None],'awgt':[self.variable],'aswgt':[None]}
         
-            if self.sic_mask!=None: 
+            if self.sic_mask!=None: #and self.variable not in ['sifb_d', 'sifb_d2', 'rhoi', 'rhoi2', 'sit_d']:
                 [vids[list(vids.keys())[x]].append('siconc') for x in [0,1,2] if vids[list(vids.keys())[x]][0] is not None]         
             return vids
         except Exception as error:
@@ -428,6 +947,8 @@ class CMIP6():
         ds = ds.to_dataset(name=self.variable)
         if self.variable == 'sifb_d2':
             ds = ds.rename({'sifb_d2':'sifb_d'})
+        if self.variable == 'sifb_d3':
+            ds = ds.rename({'sifb_d3':'sifb_d'})
         if self.variable == 'sit_d':
             ds = ds.rename({'sit_d':'sit'})
         ds = ds.assign_attrs(attrs)
@@ -458,6 +979,11 @@ class CMIP6():
             if ds.y.values[0]!=weight.y.values[0]:
                 weight['y'] = ds.y
                 weight['x'] = ds.x
+            if ds['lat'].mean('x').isnull().any().compute().item():
+                ds['lat'] = weight.lat
+                ds['lon'] = weight.lon
+                ds['y'] = weight.y
+                ds['x'] = weight.x
         if self.new_grid!=None:
             if ds.lon_b.max()>90 and 'lat_b' in weight.coords:
                 ds['lat_b'] = weight.lat_b
@@ -484,21 +1010,48 @@ class CMIP6():
             if 'bnds' in ds.dims:
                 ds=ds.isel(bnds=0)
         ds = ds.drop_vars(['sector','dcpp_init_year','nodes','type','time_bounds','vertex','bnds','iceband_bnds'], errors="ignore") 
+        #else:
+        #    ds = ds.drop_vars(['sector','dcpp_init_year','nodes','type','time_bounds'], errors="ignore") 
         return ds
-    
+
+    def _postprocessing(self, ds):
+        ds = ds.copy()
+        if 'time' in ds.variables:
+            ds = convert_time(ds)
+            ds = convert_time2(ds)
+            ds = update_member_id(ds)
+            #if 'time' in ds.dims and all(var.chunks is None for var in ds.data_vars.values()):
+            ds = set_chunks(ds,self.chunks)
+            ds = ds.drop_vars(['area','sector'],errors='ignore')
+            #if 'units' in ds.data_vars.dtypes:
+            try:
+                if ds[next(iter(ds.data_vars.dtypes))].units =='1e3 km3':
+                    if ds[next(iter(ds.data_vars.dtypes))].max() > 1000:
+                        ds = ds/1000.
+                    if ds[next(iter(ds.data_vars.dtypes))].max() > 1e8:
+                        ds = ds/1e9
+                    if 'y' in ds.dims:
+                        ds = ds.max(['x','y'])
+            except Exception as error:         
+                pass
+        return ds 
+        
     def _get_area(self,sid,grid):
-        ####no areacello for 'UKESM1-1-LL', so use 'UKESM1-0-LL' instead (same grid it appears)
+        #no areacello for 'UKESM1-1-LL', so use 'UKESM1-0-LL' instead (same grid it appears)
         if sid == 'UKESM1-1-LL':
             sid = 'UKESM1-0-LL'
-        ####the only areacello for NESM3 has wrong resolution for some reason
-        ####CESM2 appears to have the same grid, with maybe slightly different ocean masking
-        if sid == 'NESM3':
-            sid = 'CESM2'
+        #the only areacello for NESM3 has wrong resolution for some reason
+        #CESM2 appears to have the same grid, with maybe slightly different ocean masking
+        #f sid == 'NESM3':
+        #    sid = 'CESM2'
         area_subset = self.col.search(experiment_id=self.experiment_id, variable_id=['areacello'],
                                  source_id=[sid],table_id=['Ofx'], grid_label=grid)
         if area_subset.df.source_id.size == 0:
             area_subset = self.col.search(variable_id=['areacello'],
                                      source_id=[sid],table_id=['Ofx'], grid_label=grid) 
+        if self.variable in ['siflswutop','siflswdtop','siflswdbot'] and sid in ['ACCESS-CM2','MRI-ESM2-0','MPI-ESM1-2-LR']:
+            area_subset = self.col.search(variable_id=['areacella'],
+                                source_id=[sid],table_id=['fx'], grid_label=grid)
         df = area_subset.df.groupby(['source_id']).first().reset_index()
         area_subset.esmcat._df = df
         area_dict = area_subset.to_dataset_dict(aggregate=True,xarray_open_kwargs={"consolidated": True, 'decode_times':False}
@@ -507,41 +1060,53 @@ class CMIP6():
             area = area_dict[list(area_dict.keys())[0]].squeeze()
             area = area.where(area<1e35)
             area = area.drop_vars(['member_id','dcpp_init_year'], errors="ignore")
+            if 'areacella' in area.data_vars:
+                area = area.rename({'areacella':'areacello'})
             return area
-        area_subset = self.col_esgf.search(source_id=sid,variable_id='areacello',grid_label=grid)
-        for s in area_subset:
-            files = s.file_context().search()
-            dsets_esgf = [open_ds(file,self.chunks) for file in files]
-            if len(dsets_esgf) != 0:
-                dsets_esgf = list(filter(lambda x: x is not None, dsets_esgf))
-                if len(dsets_esgf) != 0:
-                    if isinstance(dsets_esgf[0],xr.Dataset):
-                        area = dsets_esgf[0]
-                        return area
+
+        try:
+            area_subset = ESGFCatalog().search(source_id=sid,variable_id='areacello',grid_label=grid,quiet=True)
+            area = load_first_valid_entry(area_subset)
+            if bool(area):
+                area = complete_preprocessing(area)
+                area = area.where(area<1e35)
+                area = area.drop_vars(['member_id','dcpp_init_year'], errors="ignore")
+                return area
+        except NoSearchResults:
+            pass  # skip silently if no data
     
     def _get_ocean_mask(self,sid,grid):
+#        if sid == 'UKESM1-1-LL':
+#            sid = 'UKESM1-0-LL'
+#        if sid == 'NESM3':
+#            sid = 'CESM2'
         ocean_subset = self.col.search(experiment_id=self.experiment_id, variable_id=['sftof'],
                                   source_id=[sid],table_id=['Ofx'], grid_label=grid)
         if ocean_subset.df.source_id.size == 0:
             ocean_subset = self.col.search(variable_id=['sftof'],
                                       source_id=[sid],table_id=['Ofx'], grid_label=grid)
+        if self.variable in ['siflswutop','siflswdtop','siflswdbot'] and sid in ['ACCESS-CM2','MRI-ESM2-0','MPI-ESM1-2-LR']:
+            ocean_subset = self.col.search(variable_id=['sftlf'],
+                                source_id=[sid],table_id=['fx'], grid_label=grid)
         df = ocean_subset.df.groupby(['source_id']).first().reset_index()
         ocean_subset.esmcat._df = df
         ocean_dict = ocean_subset.to_dataset_dict(aggregate=True,xarray_open_kwargs={"consolidated": True, 'decode_times':False}
                                                   ,storage_options={"anon": True},preprocess=complete_preprocessing,progressbar=False)
         if bool(ocean_dict):
             ocean = ocean_dict[list(ocean_dict.keys())[0]].squeeze()
-            return ocean
-        ocean_subset = self.col_esgf.search(source_id=sid,variable_id='sftof',grid_label=grid)
-        for s in ocean_subset:
-            files = s.file_context().search()
-            dsets_esgf = [open_ds(file,self.chunks) for file in files]
-            if len(dsets_esgf) != 0:
-                dsets_esgf = list(filter(lambda x: x is not None, dsets_esgf))
-                if len(dsets_esgf) != 0:
-                    if isinstance(dsets_esgf[0],xr.Dataset):
-                        ocean = dsets_esgf[0]
-                        return ocean
+            if 'sftlf' in ocean.data_vars:
+                ocean.rename({'sftlf':'sftof'})
+                ocean = (100-ocean)*100
+            return ocean.drop_vars(['member_id','dcpp_init_year'], errors="ignore")
+
+        try:
+            ocean_subset = ESGFCatalog().search(source_id=sid,variable_id='sftof',grid_label=grid,quiet=True)
+            ocean = load_first_valid_entry(ocean_subset)
+            if bool(ocean):
+                ocean = complete_preprocessing(ocean)
+                return ocean.drop_vars(['member_id','dcpp_init_year'], errors="ignore")
+        except NoSearchResults:
+            pass  # skip silently if no data
     
     def _spatial_average(self,ds,weight=None,sic=None):
         ds = ds.copy()
@@ -580,16 +1145,17 @@ class CMIP6():
             if self.sic_mask!=None:
                 ds_subset = ds_subset.where(sic>self.sic_mask)
             if not isinstance(weight,xr.DataArray):
-                ####lat is already a 2D field, so each point is weighted without having to broadcast!
-                ####if data is on a recticular grid, then we can just weight is by the cosine of lat
+                #lat is already a 2D field, so each point is weighted without having to broadcast!
+                #if data is on a recticular grid, then we can just weight is by the cosine of lat
                 lat = lat.where(ds_subset.notnull())
                 weight=np.cos(np.deg2rad(lat))/np.cos(np.deg2rad(lat)).mean('y')
                 ds_mean = (ds_subset*weight).mean(['x','y'])
             else:
-                ####if data is on a curvilinear grid, we need to weight it by the grid-cell area
-                ####here, we just compute the average over the area where there is data or where sea ice variables are not 0
+                #if data is on a curvilinear grid, we need to weight it by the grid-cell area
+                #here, we just compute the average over the area where there is data or where 
+                #sea ice variables are not 0
                 ds_subset,weight = self._fix_grids(ds_subset,weight)
-                ####should we add sifb here, or are we allowing negative freeboard values?
+                #should we add sifb here, or are we allowing negative freeboard values?
                 if self.variable in ['sit','snt','sic']: 
                     ds_mean = ((ds_subset*weight).sum(['x', 'y'],min_count=1)
                                /weight.where(np.logical_and(ds_subset.notnull(),ds_subset>0)).sum(['x','y']))
@@ -620,11 +1186,12 @@ class CMIP6():
                 ds_subset = ds.where(mask.isin(list(self.sector_sum.values())[0]))
         if vid == 'siconc':
             ds_subset = ds_subset/100
-        ####if calc==False, then don't compute the sum, just compute the grid-cell weights
         if calc==False:
+            #weight = (ds_subset*weight.fillna(0))
             weight = (ds_subset*weight)
             return weight
         if calc==True:
+            #weighted_sum = (ds_subset*weight.fillna(0)).sum(['x', 'y'],min_count=1)*10**-12
             weighted_sum = (ds_subset*weight).sum(['x', 'y'],min_count=1)*10**-12
             return weighted_sum
     
@@ -637,24 +1204,27 @@ class CMIP6():
             ds_out=new_grid
         else:
             ds_out=self.new_grid
+        #if 'member_id' in ds.mask.dims:
+        #    ds['mask'] = ds.mask.isel(member_id=0)
         if self.method=='bilinear' and sid not in unstr_sids:
             ds['mask'] = ds.mask.where(ds.mask>0)
             ds['mask'].loc[dict(y=ds['mask'].y[-1])] = ds['mask'].loc[dict(y=ds['mask'].y[-1])].fillna(0)
             extrap_method='inverse_dist'
+        #   extrap_method="nearest_s2d"
             locstream_in=False
             skipna=False
             method = self.method
         elif self.method in ['conservative_normed','conservative'] and sid not in unstr_sids:
             if (ds.lon_b==180).sum()>ds.y.size:
-                ####for some reason land masks as 180 here so we need to
-                ####redo lon_b and lat_b with unmasked lon/lat coords for accurate regridding
+                #for some reason land masks as 180 here so we need to
+                #redo lon_b and lat_b with unmasked lon/lat coords for accurate regridding
                 ds = add_corners(ds.drop_vars(['lon_b','lat_b']))
             locstream_in=False
             skipna=True
             extrap_method=None
             method = self.method
         elif sid in unstr_sids:
-            ####unstructered grids can only be regridded using nearest_s2d
+            #unstructered grids can only be regridded using nearest_s2d
             method = 'nearest_s2d'
             locstream_in=True
             skipna=True
@@ -669,42 +1239,151 @@ class CMIP6():
         regridder = xe.Regridder(ds, ds_out, method
                                  ,ignore_degenerate=True,extrap_method=extrap_method,periodic=True,locstream_in=locstream_in)
         ds_new = regridder(ds,skipna=skipna)
-        return ds_new.where(ds_new.mask).chunk(chunks={'y':ds_new.y.size,'x':ds_new.x.size})
+        return ds_new.where(ds_new.mask).chunk({'y':ds_new.y.size,'x':ds_new.x.size})
 
     def _load_data(self,vids,cat,cat_esgf,tid,grid):
-        if self.variable in ['sifb_d','sifb_d2','sit_d','rhoi','rhoi2']:
+        if self.variable in ['sifb_d','sifb_d2','sifb_d3','sit_d','rhoi','rhoi2']:
             agg=True
             xr_dict = {'coords':'minimal','data_vars':'minimal','compat':'override','combine_attrs':'override'}
         else:
             agg=False
             xr_dict = {}
         datasets = []
-        ####I used to skip these, but I keep them despite some regridding issues
-        ####skip_sids = ['BCC-CSM2-MR','BCC-ESM1','CAS-ESM2-0']
+        #I used to skip these, but I keep them despite some regridding issues
+        #skip_sids = ['BCC-CSM2-MR','BCC-ESM1','CAS-ESM2-0']
         
-        ####ICON-ESM-LR, AWI-CM-1-1-MR, AWI-ESM-1-1-LR all are on an unstructured grid and need to be regridded in a specific way
+        #['ICON-ESM-LR','AWI-CM-1-1-MR', 'AWI-ESM-1-1-LR'] all are on an unstructured grid and need to be regridded in a specific way
         unstr_sids = ['ICON-ESM-LR','AWI-CM-1-1-MR', 'AWI-ESM-1-1-LR']
         if vids['tgt'][0] is not None:
-            if self.load_from_cloud == True:
-                source_ids_cloud = cat['tgt'].df['source_id'].unique()
-                if self.verbose==True:
-                    print('{} loaded from the cloud: {}'.format(vids['tgt'],source_ids_cloud.tolist()))
-                source_ids_esgf = np.array(list(cat_esgf['tgt'].facet_counts['source_id'].keys()))
-                source_ids = np.union1d(source_ids_cloud,source_ids_esgf)
-                source_ids_esgf = np.intersect1d(source_ids_esgf,
-                   np.setxor1d(source_ids_cloud,source_ids_esgf))
-                if self.verbose==True:
-                    print('{} loaded via OpenDap: {}'.format(vids['tgt'],source_ids_esgf.tolist()))
-            if self.load_from_cloud == False:
-                source_ids_cloud = []
-                source_ids_esgf = source_ids = np.array(list(cat_esgf['tgt'].facet_counts['source_id'].keys()))
-                if self.verbose==True:
-                    print('{} loaded via OpenDap: {}'.format(vids['tgt'],source_ids_esgf.tolist()))
+            #if self.load_from_cloud == True:
+            source_ids_cloud = cat['tgt'].df['source_id'].unique()
+            source_ids_esgf = cat_esgf['tgt'].df['source_id'].unique()
+            source_ids = np.union1d(source_ids_cloud,source_ids_esgf)
+            if self.verbose==True:
+                print('{} loaded from the cloud: {}'.format(vids['tgt'],source_ids_cloud.tolist()))
+                print('{} loaded via OpenDap: {}'.format(vids['tgt'],source_ids_esgf.tolist()))
+                
             for sid in (pbar := tqdm(source_ids,leave=False)):
                 pbar.set_description(f"{self.variable}: {sid}")
             #for sid in source_ids:
                 #if sid in skip_sids:
                 #    continue
+                def add_tgt(ds):
+                    if sid=='TaiESM1' and self.variable in ['sit']:
+                        ds['sithick']=ds['sithick']/ds['siconc']/(ds['siconc']/100)                  
+                    if self.variable in ['sit','snt','sifb','sifb_d','sifb_d2','sifb_d3','sit_d']:
+                        ds[vids['tgt'][0]] = ds[vids['tgt'][0]].where(lambda x:np.abs(x)<10)
+                    #ds = ds.drop_vars(['area','sector'],errors='ignore')
+                    if self.sic_mask!=None and self.new_grid==None:
+                        sic = ds['siconc']/100
+                        ds = ds.where(sic>self.sic_mask)
+                    if self.sector_mean is not None:
+                        if 'lat' in ds.coords and 'y' in ds.dims:
+                            ds_mean = self._spatial_average(ds[vids['tgt'][0]])
+                            ds_mean = self._remove_vars(ds_mean)
+                            #if sid=='TaiESM1' and self.variable == 'sifb_d':
+                            #    ds_mean['sifb_d'] = ds_mean.sifb_d/100
+                            datasets.append(ds_mean)
+                        else:
+                            pass
+                    elif self.new_grid is not None:
+                        if self.variable not in ['tas','ts']:
+                            try:
+                                if 'lon_bounds' in ds.coords or 'lon_b' not in ds.coords:
+                                    ds = add_corners(ds.drop_vars(['lon_bounds','lat_bounds','vertex','bounds'],errors="ignore"))
+                                area = self._get_area(sid,grid)
+                                #if area is not None:
+                                #    ds,area = self._fix_grids(ds,area)
+                                try:
+                                    area.compute()
+                                except Exception:
+                                    area = calc_areacello(ds)
+                                if area is None or sid in ['KIOST-ESM','CAS-ESM2-0','BCC-CSM2-MR','BCC-ESM1','NESM3']:
+                                    area = calc_areacello(ds)
+                                ds,area = self._fix_grids(ds,area)
+                                ds = ds.assign_coords({'areacello':area.areacello})
+                                ocean = self._get_ocean_mask(sid,grid)
+                                ds,ocean = self._fix_grids(ds,ocean)
+                                ds['mask']=(ocean.sftof/100)
+                                #ds['x'] = np.arange(0,len(ds.x))
+                                #ds['y'] = np.arange(0,len(ds.y))
+                            except (IndexError,AttributeError,ValueError):
+                                if self.sic_mask!=None:
+                                    sic = ds['siconc']/100
+                                    ds['mask'] = sic.isel(time=slice(0,120)).mean(['time']).isel(member_id=0).notnull().squeeze(
+                                    ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
+                                else:
+                                    if 'iceband' in ds.coords:
+                                        ds['mask'] = ds[vids['tgt'][0]].isel(time=slice(0,120),iceband=0).mean(['time']).isel(member_id=0).notnull().squeeze(
+                                        ).drop_vars(['experiment_id','time','member_id','dcpp_init_year','iceband'],errors="ignore")
+                                    else:
+                                        ds['mask'] = ds[vids['tgt'][0]].isel(time=slice(0,120)).mean(['time']).isel(member_id=0).notnull().squeeze(
+                                        ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
+                        try:
+                            ds_new = self._regrid(ds,sid)
+                            if self.sic_mask!=None and isinstance(self.new_grid,xr.Dataset):
+                                sic = ds_new['siconc']/100
+                                #if sid=='UKESM1-0-LL':
+                                #    ds_new = interpolate_na(ds_new, ["y", "x"], method="linear")
+                                ds_new = ds_new.where(sic>self.sic_mask)
+                            ds_new = self._remove_vars(ds_new)
+                            datasets.append(ds_new[vids['tgt'][0]])
+                        except Exception as error:
+                            if self.verbose==True:
+                                print("An error occurred:", type(error).__name__, "–", error)
+                                print('Warning: Regridding failed for {} (grid={})'.format(sid,grid))
+                    elif self.variable in ['sia','sivolume']:
+                        ds = self._remove_vars(ds)
+                        datasets.append(ds[vids['tgt'][0]])
+                    else:
+                        if self.variable not in ['tas','ts'] and sid not in unstr_sids:
+                            try:
+                                area = self._get_area(sid,grid)
+                                #if area is not None:
+                                #    ds,area = self._fix_grids(ds,area)
+                                try:
+                                    area.compute()
+                                except Exception:
+                                    area = calc_areacello(ds)
+                                if area is None or sid in ['KIOST-ESM','CAS-ESM2-0','BCC-CSM2-MR','BCC-ESM1','NESM3']:
+                                    area = calc_areacello(ds)
+                                ds,area = self._fix_grids(ds,area)
+                                ds = ds.assign_coords({'areacello':area.areacello})
+                            except (IndexError,AttributeError,ValueError):
+                                if self.verbose==True:
+                                    print('Warning: areacello from {} did not load (grid={})'.format(sid,grid))
+                                ds = ds.assign_attrs(areacello='not found for this model')
+                            try:
+                                ocean = self._get_ocean_mask(sid,grid)
+                                mask = ocean.drop_vars(['member_id','dcpp_init_year'], errors="ignore").sftof
+                            except (IndexError,AttributeError,ValueError):
+                                if self.sic_mask!=None:
+                                    mask = sic.isel(time=0,member_id=0).notnull().squeeze(
+                                    ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
+                                else:
+                                    if 'iceband' in ds.coords:
+                                        mask = ds[vids['tgt'][0]].isel(time=slice(0,120),iceband=0).mean(['time']).isel(member_id=0).notnull().squeeze(
+                                        ).drop_vars(['experiment_id','time','member_id','dcpp_init_year','iceband'],errors="ignore")
+                                    else:
+                                        mask = ds[vids['tgt'][0]].isel(time=slice(0,120)).mean(['time']).isel(member_id=0).notnull().squeeze(
+                                        ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
+                            #if sid=='ACCESS-CM2' and self.variable in ['sifb']:
+                            #    ds['sifb'] = ds['sifb']/(ds['siconc']/100)
+                            ds = ds.assign_coords({'mask':mask})
+                        if sid in unstr_sids:
+                            try:
+                                ocean = self._get_ocean_mask(sid,grid)
+                                ds['mask']=(ocean.sftof/100)
+                            except (IndexError,AttributeError,ValueError):
+                                if 'iceband' in ds.coords:
+                                    ds['mask'] = ds[vids['tgt'][0]].isel(time=slice(0,120),iceband=0).mean(['time']).isel(member_id=0).notnull().squeeze(
+                                    ).drop_vars(['experiment_id','time','member_id','dcpp_init_year','iceband'],errors="ignore")
+                                else:
+                                    ds['mask'] = ds[vids['tgt'][0]].isel(time=slice(0,120)).mean(['time']).isel(member_id=0).notnull().squeeze(
+                                        ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore") 
+                            ds = self._regrid(ds,sid,grid_CESM2)
+                        datasets.append(ds[vids['tgt'][0]])
+    
                 if sid in source_ids_cloud:
                     if sid in self.skip_sids:
                         continue
@@ -721,220 +1400,129 @@ class CMIP6():
                                 subset = subset.search(member_id='r1i1p2f1')
                             agg=True
                         try:
-                            ds_dict = subset.to_dataset_dict(aggregate=agg,xarray_open_kwargs={"consolidated": True,'decode_times': True,'use_cftime':True}
+                            ds_dict = subset.to_dataset_dict(aggregate=agg
+                                                             ,xarray_open_kwargs={"consolidated": True,'decode_times': True,'use_cftime':True, 'chunks': {'time': self.chunks}}
                                                                 ,storage_options={"anon": True},preprocess=complete_preprocessing,progressbar=False
                                                         ,xarray_combine_by_coords_kwargs=xr_dict)
                         except Exception as error:
-                            ds_dict = subset.to_dataset_dict(aggregate=agg,xarray_open_kwargs={"consolidated": True,'decode_times': True,'use_cftime':False}
+                            ds_dict = subset.to_dataset_dict(aggregate=agg
+                                                             ,xarray_open_kwargs={"consolidated": True,'decode_times': True,'use_cftime':False,'chunks': {'time': self.chunks}}
                                                                 ,storage_options={"anon": True},preprocess=complete_preprocessing,progressbar=False
                                                         ,xarray_combine_by_coords_kwargs=xr_dict)
-                        dsets = list(map(postprocessing,ds_dict.values()))
+                        #print(ds_dict)
+                        dsets = list(map(self._postprocessing,ds_dict.values()))
+                        #print(dsets)
                         dsets = list(map(self._remove_vars,dsets))
+                        #print(dsets)
+                        #dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp],'member_id'
+                        #        ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
+                        #        for exp in self.experiment_id]
                         dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp]
                                 ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
                                 for exp in self.experiment_id]
+                        #print(dsets)
+                        [add_tgt(ds) for ds in dsets if len(ds.data_vars)!=0]
+                    
                     except Exception as error:
                         if self.verbose==True:
                             print("An error occurred:", type(error).__name__, "–", error)
                             print('Warning:{} from {} did not load (grid={})'.format(vids['tgt'],sid,grid))
                         continue
+                        
                 if sid in source_ids_esgf:
                     if sid in self.skip_sids:
                         continue
                     try:
-                        dsets = []
-                        subset = cat_esgf['tgt2'].search(source_id=sid)
+                        subset = cat_esgf['tgt'].clone().search(**ChainMap({'source_id':sid}, cat_esgf['tgt'].last_search),quiet=True
+                                                               ).remove_incomplete(complete=lambda sub_df: filter_missing(sub_df, missing=cat_esgf['tgt'].df))
                         if self.members=='first':
-                            subset = cat_esgf['tgt2'].constrain(source_id=sid)
-                            if np.array(list(subset.constrain(member_id='r1i1p1f1').facet_counts['member_id'].keys())).size>=1:
-                                subset = subset.search(member_id='r1i1p1f1')
-                            elif np.array(list(subset.constrain(member_id='r1i1p1f2').facet_counts['member_id'].keys())).size>=1:
-                                subset = subset.search(member_id='r1i1p1f2')
-                            elif np.array(list(subset.constrain(member_id='r1i1p1f3').facet_counts['member_id'].keys())).size>=1:
-                                subset = subset.search(member_id='r1i1p1f3')
-                            else:
-                                subset = subset.search(member_id='r1i1p2f1')
-                        if self.variable in ['sifb_d','sifb_d2','sit_d','rhoi','rhoi2']:
-                            vars = dvr[self.variable].query['variable_id']
-                        else:
-                            vars = vids['tgt']
-                        if any(var not in list(cat_esgf['tgt2'].constrain(source_id=sid).facet_counts['variable_id'].keys()) for var in vars):
-                            if self.verbose==True:
-                                print('Warning: {} not found in {}'.format(vids['tgt'],sid))
-                            continue
-                        if self.sic_mask!=None and 'siconc' not in list(cat_esgf['tgt2'].constrain(source_id=sid).facet_counts['variable_id'].keys()):
-                            if self.verbose==True:
-                                print('Warning: siconc not found in {}'.format(sid))
-                            continue
-                        for s in subset:
-                            files = s.file_context().search()
-                            dsets_esgf = [open_ds(file,self.chunks) for file in files]
-                            if len(dsets_esgf) != 0:
-                                dsets_esgf = list(filter(lambda x: x is not None, dsets_esgf))
-                                dsets_esgf = list(filter(lambda x: x.time.size>1, dsets_esgf))
-                                if len(dsets_esgf) != 0:
-                                    if isinstance(dsets_esgf[0],xr.Dataset):
-                                        try:
-                                            dsets_esgf = xr.combine_by_coords(list(map(postprocessing,dsets_esgf))
-                                                                          ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override')
-                                        except Exception:
-                                            dsets_esgf = xr.combine_nested(list(map(postprocessing,dsets_esgf))
-                                                                          ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override',concat_dim='time')                                        
-                                        dsets.append(dsets_esgf)
+                            subset.remove_ensembles()
+                    
+                        #ds_dict = subset.to_dataset_dict(prefer_streaming=True, add_measures=False, quiet=True)
+                        #dsets = list(map(complete_preprocessing,ds_dict.values()))
+                        #dsets = list(map(self._postprocessing,dsets))
+                        dsets = load_from_catalog(
+                            catalog=subset,
+                            chunks = {'time':self.chunks},
+                            preprocess=complete_preprocessing,
+                            postprocess=self._postprocessing,
+                            prefer_opendap=False,
+                            combine_method='manual',
+                            esgf_url = self.esgf_url
+                        )
+                        #dsets = list(map(self._postprocessing,dsets))
                         dsets = list(map(self._remove_vars,dsets))
-                        try:
-                            dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp if var in list(ds.keys())]
-                                        ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override')
-                                        for exp in self.experiment_id for var in vars]
-                        except Exception:
-                            dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp if var in list(ds.keys())]
-                                        ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override',concat_dim='member_id')
-                                        for exp in self.experiment_id for var in vars]
-                        dsets = [xr.combine_by_coords([ds for ds in dsets if 'experiment_id' in ds if ds.experiment_id.values[0]==exp]
-                                    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override',join='inner').drop_duplicates('member_id')
+                        #try:
+                        #    dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp]
+                        #            ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
+                        #            for exp in self.experiment_id]
+                        #except Exception as error:
+                        #    dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp],'member_id'
+                        #        ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
+                        #        for exp in self.experiment_id]
+                        dsets = [xr.concat([ds for ds in dsets if ds.experiment_id.values[0]==exp],'member_id'
+                                    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
                                     for exp in self.experiment_id]
-                        if self.variable in ['sifb_d','sifb_d2','sit_d','rhoi','rhoi2']:
-                            if any(var not in dsets[0].data_vars for var in vars):
-                                if self.verbose==True:
-                                    print('Warning: {} not loaded from {}'.format(vids['tgt'],sid))
-                                continue
-                            dsets = list(map(dvr[self.variable].func,dsets))
-                        if any(var not in dsets[0].data_vars for var in vids['tgt']):
-                            if self.verbose==True:
-                                print('Warning: {} not loaded from {}'.format(vids['tgt'],sid))
-                            continue
-                        if self.sic_mask!=None and 'siconc' not in dsets[0].data_vars:
-                            if self.verbose==True:
-                                print('Warning: siconc not loaded from {}'.format(sid))
-                            continue
+                        if self.variable in ['sifb_d','sifb_d2','sifb_d3','sit_d','rhoi','rhoi2']:
+                        #    if any(var not in dsets[0].data_vars for var in vars): ###no longer needed (I think), but needs to be revised if needed
+                        #        if self.verbose==True:
+                        #            print('Warning: {} not loaded from {}'.format(vids['tgt'],sid))
+                        #        continue
+                            dsets = list(map(dvr[self.variable].func,dsets))                    
+                        [add_tgt(ds) for ds in dsets if len(ds.data_vars)!=0]
+                    
                     except Exception as error:
                         if self.verbose==True:
                             print("An error occurred:", type(error).__name__, "–", error)
                             print('Warning:{} from {} did not load (grid={})'.format(vids['tgt'],sid,grid))
                         continue
-                    
-                def add_tgt(ds):
-                    if sid=='TaiESM1' and self.variable in ['sit']:
-                        ds['sithick']=ds['sithick']/ds['siconc']/(ds['siconc']/100)                  
-                    if self.variable in ['sit','snt','sifb','sifb_d','sifb_d2','sit_d']:
-                        ds[vids['tgt'][0]] = ds[vids['tgt'][0]].where(lambda x:np.abs(x)<10)
-                    if self.sic_mask!=None and self.new_grid==None:
-                        sic = ds['siconc']/100
-                        ds = ds.where(sic>self.sic_mask)
-                    if self.sector_mean is not None:
-                        if 'lat' in ds.coords and 'y' in ds.dims:
-                            ds_mean = self._spatial_average(ds[vids['tgt'][0]])
-                            ds_mean = self._remove_vars(ds_mean)
-                            datasets.append(ds_mean)
-                        else:
-                            pass
-                    elif self.new_grid is not None:
-                        if self.variable not in ['tas','ts']:
-                            try:
-                                if 'lon_bounds' in ds.coords or 'lon_b' not in ds.coords:
-                                    ds = add_corners(ds.drop_vars(['lon_bounds','lat_bounds','vertex','bounds'],errors="ignore"))
-                                area = self._get_area(sid,grid)
-                                try:
-                                    area.compute()
-                                except Exception:
-                                    area = calc_areacello(ds)
-                                if area is None or sid in ['KIOST-ESM','CAS-ESM2-0','BCC-CSM2-MR','BCC-ESM1']:
-                                    area = calc_areacello(ds)
-                                ds,area = self._fix_grids(ds,area)
-                                ds = ds.assign_coords({'areacello':area.areacello})
-                                ocean = self._get_ocean_mask(sid,grid)
-                                ds,ocean = self._fix_grids(ds,ocean)
-                                ds['mask']=(ocean.sftof/100)
-                            except (IndexError,AttributeError,ValueError):
-                                if self.sic_mask!=None:
-                                    sic = ds['siconc']/100
-                                    ds['mask'] = sic.isel(time=slice(0,120)).mean(['time']).isel(member_id=0).notnull().squeeze(
-                                    ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
-                                else:
-                                    ds['mask'] = ds[vids['tgt'][0]].isel(time=slice(0,120)).mean(['time']).isel(member_id=0).notnull().squeeze(
-                                    ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
-                        try:
-                            ds_new = self._regrid(ds,sid)
-                            if self.sic_mask!=None and isinstance(self.new_grid,xr.Dataset):
-                                sic = ds_new['siconc']/100
-                                ds_new = ds_new.where(sic>self.sic_mask)
-                            ds_new = self._remove_vars(ds_new)
-                            datasets.append(ds_new[vids['tgt'][0]])
-                        except Exception as error:
-                            if self.verbose==True:
-                                print("An error occurred:", type(error).__name__, "–", error)
-                                print('Warning: Regridding failed for {} (grid={})'.format(sid,grid))
-                    elif self.variable in ['sia','siv']:
-                        ds = self._remove_vars(ds)
-                        datasets.append(ds[vids['tgt'][0]])
-                    else:
-                        if self.variable not in ['tas','ts'] and sid not in unstr_sids:
-                            try:
-                                area = self._get_area(sid,grid)
-                                try:
-                                    area.compute()
-                                except Exception:
-                                    area = calc_areacello(ds)
-                                if area is None or sid in ['KIOST-ESM','CAS-ESM2-0','BCC-CSM2-MR','BCC-ESM1']:
-                                    area = calc_areacello(ds)
-                                ds,area = self._fix_grids(ds,area)
-                                ds = ds.assign_coords({'areacello':area.areacello})
-                            except (IndexError,AttributeError,ValueError):
-                                if self.verbose==True:
-                                    print('Warning: areacello from {} did not load (grid={})'.format(sid,grid))
-                                ds = ds.assign_attrs(areacello='not found for this model')
-                            try:
-                                ocean = self._get_ocean_mask(sid,grid)
-                                mask = ocean.drop_vars(['member_id','dcpp_init_year'], errors="ignore").sftof
-                            except (IndexError,AttributeError,ValueError):
-                                if self.sic_mask!=None:
-                                    mask = sic.isel(time=0,member_id=0).notnull().squeeze(
-                                    ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
-                                else:
-                                    mask = ds[vids['tgt'][0]].mean(['time']).isel(member_id=0).notnull().squeeze(
-                                    ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
-                            ds = ds.assign_coords({'mask':mask})
-                        if sid in unstr_sids:
-                            try:
-                                ocean = self._get_ocean_mask(sid,grid)
-                                ds['mask']=(ocean.sftof/100)
-                            except (IndexError,AttributeError,ValueError):
-                                ds['mask'] = ds[vids['tgt'][0]].mean(['time']).isel(member_id=0).notnull().squeeze(
-                                ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")    
-                            ds = self._regrid(ds,sid,grid_CESM2)
-                        datasets.append(ds[vids['tgt'][0]])
-                [add_tgt(ds) for ds in dsets if len(ds.data_vars)!=0]
                 
         if vids['awgt'][0] is not None:
-            if vids['tgt'][0] is not None:
-                df = pd.concat([cat['tgt'].df,cat['awgt'].df]).drop_duplicates(
-                    subset=['source_id','member_id','experiment_id'],keep='first').reset_index(drop=True)
-                df = df[df['variable_id']==vids['awgt'][0]]
-                cat['awgt'].esmcat._df = df
-                source_ids_esgf = np.intersect1d(np.array(list(cat_esgf['awgt'].facet_counts['source_id'].keys())),
-                                  np.setxor1d(np.array(list(cat_esgf['awgt'].facet_counts['source_id'].keys())),np.array(list(cat_esgf['tgt'].facet_counts['source_id'].keys()))))
-            else:
-                source_ids_esgf = np.array(list(cat_esgf['awgt'].facet_counts['source_id'].keys()))
-            if self.load_from_cloud == True:
-                source_ids_cloud = cat['awgt'].df['source_id'].unique()
-                if self.verbose==True:
-                    print('{} loaded from the cloud: {}'.format(vids['awgt'],source_ids_cloud.tolist()))
-                source_ids = np.union1d(source_ids_cloud,source_ids_esgf)
-                source_ids_esgf = np.intersect1d(source_ids_esgf,
-                   np.setxor1d(source_ids_cloud,source_ids_esgf))
-                if self.verbose==True:
-                    print('{} loaded via OpenDap: {}'.format(vids['awgt'],source_ids_esgf.tolist()))   
-            if self.load_from_cloud == False:
-                source_ids_cloud = []
-                source_ids = source_ids_esgf
-                if self.verbose==True:
-                    print('{} loaded via OpenDap: {}'.format(vids['awgt'],source_ids_esgf.tolist()))   
+            source_ids_cloud = cat['awgt'].df['source_id'].unique()
+            source_ids_esgf = cat_esgf['awgt'].df['source_id'].unique()
+            source_ids = np.union1d(source_ids_cloud,source_ids_esgf)
+            if self.verbose==True:
+                print('{} loaded from the cloud: {}'.format(vids['awgt'],source_ids_cloud.tolist()))
+                print('{} loaded via OpenDap: {}'.format(vids['awgt'],source_ids_esgf.tolist()))  
             
             for sid in (pbar := tqdm(source_ids,leave=False)):
                 pbar.set_description(f"{self.variable}: {sid}")
             #for sid in source_ids:
                 #if sid in skip_sids:
                 #    continue
+
+                def add_awgt(ds):
+                    if sid=='TaiESM1' and self.variable in ['sit']:
+                        ds['sithick']=ds['sithick']/ds['siconc']/(ds['siconc']/100)
+                    if self.variable in ['sit','snt','sifb','sifb_d','sifb_d2','sifb_d3','sit_d']:
+                        ds[vids['awgt'][0]] = ds[vids['awgt'][0]].where(lambda x:np.abs(x)<10)
+                    if sid in unstr_sids:
+                        try:
+                            ocean = self._get_ocean_mask(sid,grid)
+                            ds,ocean = self._fix_grids(ds,ocean)
+                            ds['mask']=(ocean.sftof/100)
+                        except (IndexError,AttributeError,ValueError):
+                            #ds['mask'] = ds[vids['awgt'][0]].mean(['time']).isel(member_id=0).notnull().squeeze(
+                            #).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
+                            if 'iceband' in ds.coords:
+                                ds['mask'] = ds[vids['awgt'][0]].isel(time=slice(0,120),iceband=0).mean(['time']).isel(member_id=0).notnull().squeeze(
+                                ).drop_vars(['experiment_id','time','member_id','dcpp_init_year','iceband'],errors="ignore")
+                            else:
+                                ds['mask'] = ds[vids['awgt'][0]].isel(time=slice(0,120)).mean(['time']).isel(member_id=0).notnull().squeeze(
+                                ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore") 
+                        ds = self._regrid(ds,sid,new_grid=new_grid)
+                    if self.sector_mean is not None:
+                        if self.sic_mask==None:
+                            sic=None
+                        else:
+                            sic = ds['siconc']/100
+                        ds_mean = self._spatial_average(ds=ds[vids['awgt'][0]],weight=area,sic=sic)
+                        ds_mean = self._remove_vars(ds_mean)
+                        datasets.append(ds_mean)
+                    if self.sector_sum is not None:   
+                        ds_sum = self._weighted_sum(ds=ds[vids['awgt'][0]],weight=area,vid=vids['awgt'][0])
+                        ds_sum = self._remove_vars(ds_sum)
+                        datasets.append(ds_sum) 
                     
                 if sid in source_ids_cloud:
                     if sid in self.skip_sids:
@@ -952,18 +1540,25 @@ class CMIP6():
                                 subset = subset.search(member_id='r1i1p2f1')
                             agg=True
                         try:
-                            ds_dict = subset.to_dataset_dict(aggregate=agg,xarray_open_kwargs={"consolidated": True,'decode_times': True,'use_cftime':True}
+                            ds_dict = subset.to_dataset_dict(aggregate=agg
+                                                             ,xarray_open_kwargs={"consolidated": True,'decode_times': True,'use_cftime':True,'chunks': {'time': self.chunks}}
                                                                     ,storage_options={"anon": True},preprocess=complete_preprocessing,progressbar=False
                                                         ,xarray_combine_by_coords_kwargs=xr_dict)
                         except Exception as error:
-                            ds_dict = subset.to_dataset_dict(aggregate=agg,xarray_open_kwargs={"consolidated": True,'decode_times': True,'use_cftime':False}
+                            ds_dict = subset.to_dataset_dict(aggregate=agg
+                                                             ,xarray_open_kwargs={"consolidated": True,'decode_times': True,'use_cftime':False,'chunks': {'time': self.chunks}}
                                                                 ,storage_options={"anon": True},preprocess=complete_preprocessing,progressbar=False
                                                         ,xarray_combine_by_coords_kwargs=xr_dict)
-                        dsets = list(map(postprocessing,ds_dict.values()))
+                        dsets = list(map(self._postprocessing,ds_dict.values()))
                         dsets = list(map(self._remove_vars,dsets))
+                        #dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp],'member_id'
+                        #    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
+                        #    for exp in self.experiment_id]
                         dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp]
                             ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
                             for exp in self.experiment_id]
+                        [add_awgt(ds) for ds in dsets if len(ds.data_vars)!=0 and ('x' and 'y' in ds.coords or sid in unstr_sids)]
+                        
                     except Exception as error:
                         if self.verbose==True:
                             print("An error occurred:", type(error).__name__, "–", error)
@@ -974,76 +1569,44 @@ class CMIP6():
                     if sid in self.skip_sids:
                         continue
                     try:
-                        dsets = []
-                        subset = cat_esgf['awgt2'].search(source_id=sid)
+                        subset = cat_esgf['awgt'].clone().search(**ChainMap({'source_id':sid}, cat_esgf['awgt'].last_search),quiet=True
+                                                               ).remove_incomplete(complete=lambda sub_df: filter_missing(sub_df, missing=cat_esgf['awgt'].df))
                         if self.members=='first':
-                            subset = cat_esgf['awgt2'].constrain(source_id=sid)
-                            if np.array(list(subset.constrain(member_id='r1i1p1f1').facet_counts['member_id'].keys())).size>=1:
-                                subset = subset.search(member_id='r1i1p1f1')
-                            elif np.array(list(subset.constrain(member_id='r1i1p1f2').facet_counts['member_id'].keys())).size>=1:
-                                subset = subset.search(member_id='r1i1p1f2')
-                            elif np.array(list(subset.constrain(member_id='r1i1p1f3').facet_counts['member_id'].keys())).size>=1:
-                                subset = subset.search(member_id='r1i1p1f3')
-                            else:
-                                subset = subset.search(member_id='r1i1p2f1')
-                        if self.variable in ['sifb_d','sifb_d2','sit_d','rhoi','rhoi2']:
-                            vars = dvr[self.variable].query['variable_id']
-                        else:
-                            vars = vids['awgt']
-                        if any(var not in list(cat_esgf['awgt2'].constrain(source_id=sid).facet_counts['variable_id'].keys()) for var in vars):
-                            if self.verbose==True:
-                                print('Warning: {} not found in {}'.format(vids['awgt'],sid))
-                            continue
-                        if self.sic_mask!=None and 'siconc' not in list(cat_esgf['awgt2'].constrain(source_id=sid).facet_counts['variable_id'].keys()):
-                            if self.verbose==True:
-                                print('Warning: siconc not found in {}'.format(sid))
-                            continue
-                        for s in subset:
-                            files = s.file_context().search()
-                            dsets_esgf = [open_ds(file,self.chunks) for file in files]
-                            if len(dsets_esgf) != 0:
-                                dsets_esgf = list(filter(lambda x: x is not None, dsets_esgf))
-                                dsets_esgf = list(filter(lambda x: x.time.size>1, dsets_esgf))
-                                if len(dsets_esgf) != 0:
-                                    if isinstance(dsets_esgf[0],xr.Dataset):
-                                        try:
-                                            dsets_esgf = xr.combine_by_coords(list(map(postprocessing,dsets_esgf))
-                                                                              ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override')
-                                        except Exception:
-                                            dsets_esgf = xr.combine_nested(list(map(postprocessing,dsets_esgf))
-                                                                              ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override',concat_dim='time')                                      
-                                        dsets.append(dsets_esgf)
+                            subset.remove_ensembles()
+                    
+                        #ds_dict = subset.to_dataset_dict(prefer_streaming=True, add_measures=False, quiet=True)
+                        #dsets = list(map(complete_preprocessing,ds_dict.values()))
+                        #dsets = list(map(self._postprocessing,dsets))
+                        dsets = load_from_catalog(
+                            catalog=subset,
+                            chunks = {'time':self.chunks},
+                            preprocess=complete_preprocessing,
+                            postprocess=self._postprocessing,
+                            prefer_opendap=False,
+                            combine_method='manual')
+                        #dsets = list(map(self._postprocessing,dsets))
                         dsets = list(map(self._remove_vars,dsets))
                         try:
-                            dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp if var in list(ds.keys())]
-                                        ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override')
-                                        for exp in self.experiment_id for var in vars]
-                        except Exception:
-                            dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp if var in list(ds.keys())]
-                                        ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override',concat_dim='member_id')
-                                        for exp in self.experiment_id for var in vars]
-                        dsets = [xr.combine_by_coords([ds for ds in dsets if 'experiment_id' in ds if ds.experiment_id.values[0]==exp]
-                                    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override',join='inner').drop_duplicates('member_id')
+                            dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp]
+                                    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
                                     for exp in self.experiment_id]
-                        if self.variable in ['sifb_d','sifb_d2','sithick_d','rhoi','rhoi2']:
-                            if any(var not in dsets[0].data_vars for var in vars):
-                                if self.verbose==True:
-                                    print('Warning: {} not loaded from {}'.format(vids['awgt'],sid))
-                                continue
+                        except Exception as error:
+                            dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp],'member_id'
+                                ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
+                                for exp in self.experiment_id]
+                        if self.variable in ['sifb_d','sifb_d2','sifb_d3','sithick_d','rhoi','rhoi2']:
+                        #    if any(var not in dsets[0].data_vars for var in vars): ###no longer needed (I think), but needs to be revised if needed
+                        #        if self.verbose==True:
+                        #            print('Warning: {} not loaded from {}'.format(vids['awgt'],sid))
+                        #        continue
                             dsets = list(map(dvr[self.variable].func,dsets))
-                        if any(var not in dsets[0].data_vars for var in vids['awgt']):
-                            if self.verbose==True:
-                                print('Warning: {} not loaded from {}'.format(vids['awgt'],sid))
-                            continue
-                        if self.sic_mask!=None and 'siconc' not in dsets[0].data_vars:
-                            if self.verbose==True:
-                                print('Warning: siconc not loaded from {}'.format(sid))
-                            continue
+                        [add_awgt(ds) for ds in dsets if len(ds.data_vars)!=0 and ('x' and 'y' in ds.coords or sid in unstr_sids)]
+                        
                     except Exception as error:
                         if self.verbose==True:
                             print("An error occurred:", type(error).__name__, "–", error)
                             print('Warning:{} from {} did not load (grid={})'.format(vids['awgt'],sid,grid))
-
+                        continue    
                 try:
                     if sid in unstr_sids:
                         new_grid = grid_CESM2
@@ -1055,6 +1618,8 @@ class CMIP6():
                         except Exception:
                             area = calc_areacello(dsets[0])
                         if area is None or sid in ['KIOST-ESM','CAS-ESM2-0','BCC-CSM2-MR','BCC-ESM1']:
+                            #if sid in ['KIOST-ESM','CAS-ESM2-0','BCC-CSM2-MR','BCC-ESM1']:
+                            #    dset,area = self._fix_grids(dsets[0],area.areacello)
                             area = calc_areacello(dsets[0])
                         area = area.areacello
                 except (IndexError,AttributeError,ValueError):
@@ -1062,65 +1627,43 @@ class CMIP6():
                         print('Warning: area from {} not found (grid={})'.format(sid,grid))
                     continue
                         
-                def add_awgt(ds):
-                    if sid=='TaiESM1' and self.variable in ['sit']:
+        if vids['aswgt'][0] is not None:
+            source_ids_cloud = cat['aswgt'].df['source_id'].unique()
+            source_ids_esgf = cat_esgf['aswgt'].df['source_id'].unique()
+            source_ids = np.union1d(source_ids_cloud,source_ids_esgf)
+            if self.verbose==True:
+                print('{} loaded from the cloud: {}'.format(vids['aswgt'],source_ids_cloud.tolist()))
+                print('{} loaded via OpenDap: {}'.format(vids['aswgt'],source_ids_esgf.tolist()))  
+                
+            for sid in (pbar := tqdm(source_ids,leave=False)):
+                pbar.set_description(f"{self.variable}: {sid}")
+                #if sid in skip_sids:
+                #    continue
+
+                def add_aswgt(ds):
+                    if sid=='TaiESM1':
                         ds['sithick']=ds['sithick']/ds['siconc']/(ds['siconc']/100)
-                    if self.variable in ['sit','snt','sifb','sifb_d','sifb_d2','sit_d']:
-                        ds[vids['awgt'][0]] = ds[vids['awgt'][0]].where(lambda x:np.abs(x)<10)
                     if sid in unstr_sids:
                         try:
                             ocean = self._get_ocean_mask(sid,grid)
                             ds,ocean = self._fix_grids(ds,ocean)
                             ds['mask']=(ocean.sftof/100)
                         except (IndexError,AttributeError,ValueError):
-                            ds['mask'] = ds[vids['awgt'][0]].mean(['time']).isel(member_id=0).notnull().squeeze(
-                            ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
-                        ds = self._regrid(ds,sid,new_grid=new_grid)
-                    if self.sector_mean is not None:
-                        if self.sic_mask==None:
-                            sic=None
-                        else:
-                            sic = ds['siconc']/100
-                        ds_mean = self._spatial_average(ds=ds[vids['awgt'][0]],weight=area,sic=sic)
-                        ds_mean = self._remove_vars(ds_mean)
-                        datasets.append(ds_mean)
-                    if self.sector_sum is not None:   
-                        ds_sum = self._weighted_sum(ds=ds[vids['awgt'][0]],weight=area,vid=vids['awgt'][0])
-                        ds_sum = self._remove_vars(ds_sum)
-                        datasets.append(ds_sum) 
-                [add_awgt(ds) for ds in dsets if len(ds.data_vars)!=0 and ('x' and 'y' in ds.coords or sid in unstr_sids)]
-        if vids['aswgt'][0] is not None:
-            df1 = pd.concat([cat['tgt'].df,cat['awgt'].df,cat['aswgt'].search(variable_id='siconc').df]).drop_duplicates(
-                subset=['source_id','member_id','experiment_id'],keep='first').reset_index(drop=True)
-            df2 = pd.concat([cat['tgt'].df,cat['awgt'].df,cat['aswgt'].search(variable_id=vids['aswgt'][0]).df]).drop_duplicates(
-                subset=['source_id','member_id','experiment_id'],keep='first').reset_index(drop=True)
-            df1 = df1[df1['variable_id']=='siconc']
-            df2 = df2[df2['variable_id']==vids['aswgt'][0]]
-            cat['aswgt'].esmcat._df = pd.concat([df1,df2]).reset_index(drop=True)
+                            #ds['mask'] = ds[vids['aswgt'][0]].mean(['time']).isel(member_id=0).notnull().squeeze(
+                            #).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
+                            if 'iceband' in ds.coords:
+                                ds['mask'] = ds[vids['aswgt'][0]].isel(time=slice(0,120),iceband=0).mean(['time']).isel(member_id=0).notnull().squeeze(
+                                ).drop_vars(['experiment_id','time','member_id','dcpp_init_year','iceband'],errors="ignore")
+                            else:
+                                ds['mask'] = ds[vids['aswgt'][0]].isel(time=slice(0,120)).mean(['time']).isel(member_id=0).notnull().squeeze(
+                                ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
 
-            source_ids_tgt = np.array(list(cat_esgf['tgt'].facet_counts['source_id'].keys()))
-            source_ids_awgt = np.array(list(cat_esgf['awgt'].facet_counts['source_id'].keys()))
-            source_ids_aswgt =np.array(list(cat_esgf['aswgt'].facet_counts['source_id'].keys()))
-            source_ids_esgf = np.intersect1d(source_ids_aswgt,np.setxor1d(source_ids_aswgt,
-                                              np.union1d(source_ids_awgt,source_ids_tgt)))
-            if self.load_from_cloud == True:
-                source_ids_cloud = cat['aswgt'].df['source_id'].unique()
-                if self.verbose==True:
-                    print('{} loaded from the cloud: {}'.format(vids['aswgt'],source_ids_cloud.tolist()))
-                source_ids = np.union1d(source_ids_cloud,source_ids_esgf)
-                source_ids_esgf = np.intersect1d(source_ids_esgf,
-                   np.setxor1d(source_ids_cloud,source_ids_esgf))
-                if self.verbose==True:
-                    print('{} loaded via OpenDap: {}'.format(vids['aswgt'],source_ids_esgf.tolist()))
-            if self.load_from_cloud == False:
-                source_ids_cloud = []
-                source_ids = source_ids_esgf
-                if self.verbose==True:
-                    print('{} loaded via OpenDap: {}'.format(vids['aswgt'],source_ids_esgf.tolist()))
-            for sid in (pbar := tqdm(source_ids,leave=False)):
-                pbar.set_description(f"{self.variable}: {sid}")
-                #if sid in skip_sids:
-                #    continue
+                        ds = self._regrid(ds,sid,new_grid=new_grid)
+                    ds['sithick'] = ds['sithick'].where(lambda x:np.abs(x)<10)
+                    sia_grid = self._weighted_sum(ds=ds['siconc'],weight=area,vid='siconc',calc=False)
+                    ds_sum = self._weighted_sum(ds=ds[vids['aswgt'][0]],weight=sia_grid,vid=vids['aswgt'][0])
+                    ds_sum = self._remove_vars(ds_sum)
+                    datasets.append(ds_sum)
 
                 if sid in source_ids_cloud:
                     if sid in self.skip_sids:
@@ -1137,14 +1680,20 @@ class CMIP6():
                             else:
                                 subset = subset.search(member_id='r1i1p2f1')
                             agg=True
-                        ds_dict = subset.to_dataset_dict(aggregate=agg,xarray_open_kwargs={"consolidated": True,'decode_times': True,'use_cftime':True}
+                        ds_dict = subset.to_dataset_dict(aggregate=agg
+                                                         ,xarray_open_kwargs={"consolidated": True,'decode_times': True,'use_cftime':True,'chunks': {'time': self.chunks}}
                                                                     ,storage_options={"anon": True},preprocess=complete_preprocessing,progressbar=False
                                                         ,xarray_combine_by_coords_kwargs=xr_dict)
-                        dsets = list(map(postprocessing,ds_dict.values()))
+                        dsets = list(map(self._postprocessing,ds_dict.values()))
                         dsets = list(map(self._remove_vars,dsets))
+                        #dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp],'member_id'
+                        #    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
+                        #    for exp in self.experiment_id]
                         dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp]
                             ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
                             for exp in self.experiment_id]
+                        [add_aswgt(ds) for ds in dsets if len(ds.data_vars)!=0 and 'x' and 'y' in ds.coords]
+                        
                     except Exception as error:
                         if self.verbose==True:
                             print("An error occurred:", type(error).__name__, "–", error)                 
@@ -1155,68 +1704,40 @@ class CMIP6():
                     if sid in self.skip_sids:
                         continue
                     try:
-                        dsets = []
-                        subset = cat_esgf['aswgt2'].search(source_id=sid)
+                        subset = cat_esgf['aswgt'].clone().search(**ChainMap({'source_id':sid}, cat_esgf['awgt'].last_search),quiet=True
+                                                               ).remove_incomplete(complete=lambda sub_df: filter_missing(sub_df, missing=cat_esgf['aswgt'].df))
                         if self.members=='first':
-                            subset = cat_esgf['aswgt2'].constrain(source_id=sid)
-                            if np.array(list(subset.constrain(member_id='r1i1p1f1').facet_counts['member_id'].keys())).size>=1:
-                                subset = subset.search(member_id='r1i1p1f1')
-                            elif np.array(list(subset.constrain(member_id='r1i1p1f2').facet_counts['member_id'].keys())).size>=1:
-                                subset = subset.search(member_id='r1i1p1f2')
-                            elif np.array(list(subset.constrain(member_id='r1i1p1f3').facet_counts['member_id'].keys())).size>=1:
-                                subset = subset.search(member_id='r1i1p1f3')
-                            else:
-                                subset = subset.search(member_id='r1i1p2f1')
-                        if 'siconc' not in list(cat_esgf['aswgt2'].constrain(source_id=sid).facet_counts['variable_id'].keys()):
-                            if self.verbose==True:
-                                print('Warning: siconc not found in {}'.format(sid))
-                            continue
-                        if 'sithick' not in list(cat_esgf['aswgt2'].constrain(source_id=sid).facet_counts['variable_id'].keys()):
-                            if self.verbose==True:
-                                print('Warning: sithick not found in {}'.format(sid))
-                            continue
-                        for s in subset:
-                            files = s.file_context().search()
-                            dsets_esgf = [open_ds(file,self.chunks) for file in files]
-                            if len(dsets_esgf) != 0:
-                                dsets_esgf = list(filter(lambda x: x is not None, dsets_esgf))
-                                dsets_esgf = list(filter(lambda x: x.time.size>1, dsets_esgf))
-                                if len(dsets_esgf) != 0:
-                                    if isinstance(dsets_esgf[0],xr.Dataset):
-                                        try:
-                                            dsets_esgf = xr.combine_by_coords(list(map(postprocessing,dsets_esgf))
-                                                                          ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override')
-                                        except Exception:
-                                            dsets_esgf = xr.combine_nested(list(map(postprocessing,dsets_esgf))
-                                                                          ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override',concat_dim='time')                                           
-                                        dsets.append(dsets_esgf)
-
+                            subset.remove_ensembles()
+                    
+                        #ds_dict = subset.to_dataset_dict(prefer_streaming=True, add_measures=False, quiet=True)
+                        #dsets = list(map(complete_preprocessing,ds_dict.values()))
+                        #dsets = list(map(self._postprocessing,dsets))
+                        dsets = load_from_catalog(
+                            catalog=subset,
+                            chunks = {'time':self.chunks},
+                            preprocess=complete_preprocessing,
+                            postprocess=self._postprocessing,
+                            prefer_opendap=False,
+                            combine_method='manual',
+                            esgf_url = self.esgf_url
+                        )
+                        #dsets = list(map(self._postprocessing,dsets))
                         dsets = list(map(self._remove_vars,dsets))
                         try:
-                            dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp if var in list(ds.keys())]
-                                        ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override')
-                                        for exp in self.experiment_id for var in ['siconc','sithick']]
-                        except Exception:
-                            dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp if var in list(ds.keys())]
-                                        ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override',concat_dim='member_id')
-                                        for exp in self.experiment_id for var in ['siconc','sithick']]
-                        dsets = [xr.combine_by_coords([ds for ds in dsets if 'experiment_id' in ds if ds.experiment_id.values[0]==exp]
-                                    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override').drop_duplicates('member_id')
+                            dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp]
+                                    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
                                     for exp in self.experiment_id]
-                        if 'siconc' not in dsets[0].data_vars:
-                            if self.verbose==True:
-                                print('Warning: siconc not loaded from {}'.format(sid))
-                            continue
-                        if 'sithick' not in dsets[0].data_vars:
-                            if self.verbose==True:
-                                print('Warning: sithick not loaded from {}'.format(sid))
-                            continue
+                        except Exception as error:
+                            dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp],'member_id'
+                                    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
+                                    for exp in self.experiment_id]
+                        [add_aswgt(ds) for ds in dsets if len(ds.data_vars)!=0 and 'x' and 'y' in ds.coords]
+                        
                     except Exception as error:
                         if self.verbose==True:
                             print("An error occurred:", type(error).__name__, "–", error)
                             print('Warning:{} from {} did not load (grid={})'.format(vids['aswgt'],sid,grid))
-                        continue
-
+                        continue   
                 try:
                     if sid in unstr_sids:
                         new_grid = grid_CESM2
@@ -1227,7 +1748,9 @@ class CMIP6():
                             area.compute()
                         except Exception:
                             area = calc_areacello(dsets[0])
-                        if area is None or sid in ['KIOST-ESM','CAS-ESM2-0','BCC-CSM2-MR','BCC-ESM1']:
+                        if area is None or sid in ['KIOST-ESM','CAS-ESM2-0','BCC-CSM2-MR','BCC-ESM1','NESM3']:
+                            #if sid in ['KIOST-ESM','CAS-ESM2-0','BCC-CSM2-MR','BCC-ESM1']:
+                            #    dset,area = self._fix_grids(dsets[0],area.areacello)
                             area = calc_areacello(dsets[0])
                         area = area.areacello
                 except (IndexError,AttributeError,ValueError):
@@ -1235,30 +1758,13 @@ class CMIP6():
                         print('Warning: area from {} not found (grid={})'.format(sid,grid))
                     continue
                     
-                def add_aswgt(ds):
-                    if sid=='TaiESM1':
-                        ds['sithick']=ds['sithick']/ds['siconc']/(ds['siconc']/100)
-                    if sid in unstr_sids:
-                        try:
-                            ocean = self._get_ocean_mask(sid,grid)
-                            ds,ocean = self._fix_grids(ds,ocean)
-                            ds['mask']=(ocean.sftof/100)
-                        except (IndexError,AttributeError,ValueError):
-                            ds['mask'] = ds[vids['aswgt'][0]].mean(['time']).isel(member_id=0).notnull().squeeze(
-                            ).drop_vars(['experiment_id','time','member_id','dcpp_init_year'],errors="ignore")
-                        ds = self._regrid(ds,sid,new_grid=new_grid)
-                    ds['sithick'] = ds['sithick'].where(lambda x:np.abs(x)<10)
-                    sia_grid = self._weighted_sum(ds=ds['siconc'],weight=area,vid='siconc',calc=False)
-                    ds_sum = self._weighted_sum(ds=ds[vids['aswgt'][0]],weight=sia_grid,vid=vids['aswgt'][0])
-                    ds_sum = self._remove_vars(ds_sum)
-                    datasets.append(ds_sum)
-                [add_aswgt(ds) for ds in dsets if len(ds.data_vars)!=0 and 'x' and 'y' in ds.coords]
         try:
             dsets = list(map(self._convert_to_dataset,datasets))
             ds = xr.concat([xr.concat([ds for ds in dsets if ds.experiment_id.values[0]==exp],'member_id'
                             ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
                        for exp in self.experiment_id],'experiment_id',combine_attrs='override')
             return ds
+            #return dsets
         except ValueError:
             pass
 
@@ -1279,7 +1785,9 @@ class CMIP6():
                 data = self._load_data(vids=vids,cat=cat,cat_esgf=cat_esgf,tid=tid,grid=grid)
             if data is None:
                 continue
-            if len(data.data_vars) != 0:
+            #if len(data.data_vars) != 0:
+            #    datasets.append(data)
+            if len(data) != 0:
                 datasets.append(data)
         if len(datasets) == 0:
             if self.verbose==True:
@@ -1287,8 +1795,298 @@ class CMIP6():
             return
         else:
             return xr.concat(datasets,'member_id').drop_duplicates('member_id')
+            #return datasets
     
     def data_summary(self):
-        vids,tid=self._get_vids()
+        vids,tid=self._get_vids(),self.tid
         cat,cat_esgf = self._get_cat(vids=vids,tid=tid,grid=self.grid_label[0])
         return cat,cat_esgf
+
+
+def shift_and_convert_time(ds, delta_years=1700):
+    # Calculate year difference from shift point
+    #original_years = xr.DataArray([t.year for t in ds.time.values], dims="time")
+    #min_year = int(original_years.min())
+        
+    # If already >= shift_years, no need to shift
+    #if min_year >= shift_years:
+    #    return ds.convert_calendar("proleptic_gregorian", use_cftime=False)
+        
+    # Shift the year values
+    #delta_years = shift_years - min_year
+    shifted_times = [pd.Timestamp(f"{t.year + delta_years}-{t.month:02d}-{t.day:02d}") for t in ds.time.values]
+        
+    # Replace time coordinate
+    ds = ds.assign_coords(time=("time", shifted_times))
+        
+    # Optionally save metadata about the shift
+    ds.attrs["time_shift_years"] = delta_years
+    return ds
+
+class CESM():
+    def __init__(self,variable, source_id='CESM2-LENS', sector_mean=None,sector_sum=None,time_chunks=200, shift_years=None,shift_months=-1,
+                 new_grid=None, method='conservative_normed',sic_mask=None,verbose=False,data_path='/'):
+        #at the moment, there is no ability to take spatial averages and sums here, but maybe there will be a need to add in the future
+        self.variable = variable
+        self.source_id = source_id
+        self.time_chunks = time_chunks
+        self.data_path = data_path
+        self.new_grid = new_grid
+        self.method = method
+        self.data_path=data_path
+        self.sic_mask = sic_mask
+        self.verbose = verbose
+        self.shift_years = shift_years
+        self.shift_months = shift_months
+
+    def preprocess_static_vars(self,ds):
+        for var in list(ds.data_vars):
+            if var not in ['hs','hi','sifb','aice','sisnthick','sithick','apeff_ai','apond_ai','siflswutop','siflswdtop','siflswdbot','uvel_d','vvel_d']:
+                ds = ds.set_coords(var)
+        return ds
+
+    def rename(self,ds):
+        if 'TLON' in ds.coords:
+            ds = ds.rename({'TLON':'lon','TLAT':'lat'})
+        if 'nj' in ds.coords:
+            ds = ds.rename({'ni':'x','nj':'y'})
+        if 'nvertices' in ds.coords:
+            ds=ds.rename({'nvertices':'vertex'})
+        if 'vertex' in ds.variables and 'y' in ds.variables:
+            if 'lont_bounds' in ds.variables:
+                lon_corners = cfxr.bounds_to_vertices(ds.lont_bounds.chunk(dict(vertex=-1,y=-1,x=-1)), "vertex", order=None)
+                lat_corners = cfxr.bounds_to_vertices(ds.latt_bounds.chunk(dict(vertex=-1,y=-1,x=-1)), "vertex", order=None)
+            ds=ds.assign_coords(lon_b=lon_corners, lat_b=lat_corners)
+            ds=ds.rename({'y_vertices':'y_b','x_vertices':'x_b'})
+        if 'sisnthick' in ds.variables:
+            ds=ds.rename({'sisnthick':'snt'})
+        if 'aice' in ds.variables:
+            ds=ds.rename({'aice':'sic'})
+        if 'sithick' in ds.variables:
+            ds=ds.rename({'sithick':'sit'})
+        #if 'apond_ai' in ds.variables:
+        #    ds=ds.rename({'apond_ai':'simpconc'})
+        if 'tmask' in ds.coords:
+            ds=ds.rename({'tmask':'mask'})
+        if 'tarea' in ds.coords:
+            ds=ds.rename({'tarea':'areacello'})
+        return ds
+        
+    def _extract_member_number(self,casename):
+        # Try LE2-style:
+        match_le2 = re.search(r"LE2-(\d+)\.(\d+)", casename)
+        if match_le2:
+            return match_le2.group(1) + match_le2.group(2)
+    
+        # Try CMIP6-style:
+        match_cmip6 = re.search(r"CMIP6-[^.]*\.\d+\.(\d+)\.cice", casename)
+        if match_cmip6:
+            return match_cmip6.group(1)
+
+        return None
+    
+    def _extract_experiment_id(self,casename):
+        parts = casename.split(".")
+        if len(parts) >= 3:
+            return parts[2]  # 0=b, 1=e21, 2=BSSP370cmip6
+        return None
+    
+    def _standardize_experiment_id(self,casename):
+        exp = self._extract_experiment_id(casename)
+        if exp:
+            match = re.search(r"(SSP\d{3})", exp.upper())
+            return match.group(1).lower() if match else exp.lower()
+        return None
+    
+    def update_member_id(self,ds):
+        ds = ds.expand_dims({'member_id':[self.source_id+'_'+self._extract_member_number(ds.attrs['title'])]})    
+        ds['member_id'] = ds.member_id.astype('<U25')
+        ds = ds.expand_dims({'experiment_id':[self._standardize_experiment_id(ds.attrs['title'])]})
+        ds['experiment_id'] = ds.experiment_id.astype('<U10')
+        return ds
+
+    def update_member_id(self, ds):
+        # Use the real filename from encoding
+        filename = os.path.basename(ds.encoding.get('source', ''))
+        #print(f"DEBUG: using filename = {filename}")
+    
+        member = self._extract_member_number(filename)
+        if not member:
+            ds = ds.expand_dims({'member_id': [f"{self.source_id}"]})
+            ds['member_id'] = ds.member_id.astype('<U25')
+
+        else:
+            ds = ds.expand_dims({'member_id': [f"{self.source_id}_{member}"]})
+            ds['member_id'] = ds.member_id.astype('<U25')
+            
+        experiment = self._standardize_experiment_id(filename)
+        if not experiment:
+            raise ValueError(f"Could not extract experiment ID from: {filename}")
+    
+        ds = ds.expand_dims({'experiment_id': [experiment]})
+        ds['experiment_id'] = ds.experiment_id.astype('<U10')
+    
+        return ds
+    
+    def convert_time(self,ds):
+        try:
+            exp_id = ds.experiment_id
+            # Apply time slicing only if it makes sense
+            if exp_id == "historical":
+                ds = ds.sel(time=slice("1850-01", "2014-12"))
+            elif exp_id in ['ssp126','ssp245','ssp370','ssp585']:
+                ds = ds.sel(time=slice("2015-01", "2100-12"))
+
+            if self.shift_years is not None:
+                ds = shift_and_convert_time(ds,self.shift_years)
+    
+            # Fix time formatting
+            if "time" in ds.coords:
+                ds["time"] = pd.to_datetime(ds.time.dt.strftime("%Y-%m-%d").values)
+    
+            # Drop duplicate timestamps
+            ds = ds.drop_duplicates("time", keep="first")
+            return ds
+    
+        except Exception as e:
+            print(f"[convert_time] ⚠️ Error: {e}")
+            return ds
+    
+    def shift_time_by_months(self,ds, n=1):
+        from dateutil.relativedelta import relativedelta
+        """
+        Shift the time coordinate of an xarray Dataset by `n` months.
+        Handles both cftime and datetime64 time types.
+        """
+        try:
+            time = ds["time"].values
+            first_time = time[0]
+    
+            # Use cftime logic
+            if isinstance(first_time, cftime.DatetimeNoLeap) or isinstance(first_time, cftime.Datetime360Day) or isinstance(first_time, cftime.DatetimeJulian):
+                shifted_time = [t + relativedelta(months=n) for t in time]
+    
+            # Use pandas datetime logic
+            elif isinstance(first_time, (np.datetime64, pd.Timestamp)):
+                shifted_time = pd.to_datetime(time) + pd.DateOffset(months=n)
+    
+            else:
+                raise TypeError(f"Unsupported time type: {type(first_time)}")
+    
+            # Assign back to dataset
+            ds = ds.copy()
+            ds["time"] = ("time", shifted_time)
+            return ds
+    
+        except Exception as e:
+            print(f"[shift_time_by_months] ⚠️ Error: {e}")
+            return ds
+    
+    def preprocessing(self,ds):
+        ds = self.preprocess_static_vars(ds)
+        ds = promote_empty_dims(ds)
+        ds = correct_coordinates(ds)
+        ds = self.rename(ds)
+        ds = self.update_member_id(ds)
+        ds = self.convert_time(ds)
+        ds = self.shift_time_by_months(ds, n=self.shift_months)
+        return ds
+    
+    def calc_freeboard(self,ds):
+        rho_w = 1026 #kg/m3
+        rho_i = 916 #kg/m3
+        rho_sn = 330 #kg/m3
+        H_i = ds.sit.where(lambda x:np.abs(x)<10)
+        H_sn = ds.snt.where(lambda x:np.abs(x)<10)
+        ds['sifb_d'] = H_i * ((rho_w - rho_i)/rho_w) - H_sn * (rho_sn/rho_w)
+        return ds
+
+    def calc_sit(self,ds):
+        ds['sit'] = ds.hi/ds.sic
+        return ds
+
+    def calc_snt(self,ds):
+        ds['snt'] = ds.hs/ds.sic
+        return ds
+    
+    def calc_simpconc(self,ds):
+        ds['simpconc'] = ds[self.variable]*100
+        return ds
+
+    def regrid(self,ds,new_grid=None):
+        if self.new_grid == None:
+            ds_out=new_grid
+        else:
+            ds_out=self.new_grid
+        locstream_in=False
+        skipna=True
+        extrap_method=None
+        regridder = xe.Regridder(ds, ds_out, self.method
+                                ,ignore_degenerate=True,extrap_method=extrap_method,periodic=True,locstream_in=locstream_in)
+        ds_new = regridder(ds,skipna=skipna)
+        return ds_new.where(ds_new.mask).chunk({'y':ds_new.y.size,'x':ds_new.x.size})
+
+    def load_data(self):
+        xr_dict = {'coords':'minimal','data_vars':'minimal','compat':'override','combine_attrs':'override'}
+        if self.variable in ['sithick','aice','sisnthick','siflswutop','siflswdtop','siflswdbot','uvel_d','vvel_d']:
+            ds = xr.open_mfdataset(self.data_path+'*{}*.nc'.format(self.variable)
+                               ,chunks={'time':1}
+                            , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
+            ds = ds.chunk({'time': self.time_chunks})
+        elif self.variable in ['hi','hs']:
+            ds = xr.open_mfdataset(self.data_path+'*.nc'
+                               ,chunks={'time':1}
+                            , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
+            ds = ds.chunk({'time': self.time_chunks})
+            ds = self.calc_sit(ds)
+            ds = self.calc_snt(ds)
+        elif self.variable in ['sifb_d']:
+            ds = xr.open_mfdataset(self.data_path+'*.nc'
+                               ,chunks={'time':1}
+                            , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
+            ds = ds.chunk({'time': self.time_chunks})
+            if 'hi' in ds.data_vars:
+                ds = self.calc_sit(ds)
+                ds = self.calc_snt(ds)
+            ds = self.calc_freeboard(ds)
+        elif self.variable in ['apond_ai','apeff_ai']:
+            ds = xr.open_mfdataset(self.data_path+'*{}*.nc'.format(self.variable)
+                               ,chunks={'time':1}
+                            , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
+            ds = ds.chunk({'time': self.time_chunks})
+            ds = self.calc_simpconc(ds)
+        else:
+            print('variable not available')
+            return
+        if self.sic_mask!=None:
+            if 'sic' not in ds.data_vars:
+                sic = xr.open_mfdataset(self.data_path+'*{}*.nc'.format('aice')
+                               ,chunks={'time':1}
+                            , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict).sic
+                sic = sic.chunk({'time': self.time_chunks})
+            else:
+                sic = ds.sic
+            ds = ds.where(sic>self.sic_mask)
+
+        if self.variable=='sithick':
+            self.variable = 'sit'
+        if self.variable=='sisnthick':
+            self.variable = 'snt'
+        if self.variable=='aice':
+            self.variable = 'sic'
+        if self.variable in ['apond_ai','apeff_ai']:
+            self.variable = 'simpconc'
+        if self.variable=='hi':
+            self.variable = 'sit'
+        if self.variable=='hs':
+            self.variable = 'snt'
+        
+            
+        keep_coords = ['experiment_id','member_id','lon','lat','x','y','mask','areacello','time']
+
+        if self.new_grid==None:
+            ds = ds.drop_vars([var for var in ds.data_vars if var != self.variable])
+            return ds.drop_vars([coord for coord in ds.coords if coord not in keep_coords])
+        else:
+            ds_regridded = self.regrid(ds.drop_vars([var for var in ds.data_vars if var != self.variable]))
+            return ds_regridded.drop_vars([coord for coord in ds_regridded.coords if coord not in keep_coords])

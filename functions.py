@@ -14,6 +14,7 @@ from matplotlib.colors import ListedColormap
 import warnings
 from scipy import signal
 import pandas as pd
+import xesmf as xe
 
 cat_url = "https://cmip6-pds.s3.amazonaws.com/pangeo-cmip6.json"
 cat_url2 = "https://storage.googleapis.com/cmip6/cmip6-pgf-ingestion-test/catalog/catalog.json"
@@ -124,6 +125,39 @@ def esgf_search(server="https://esgf-node.llnl.gov/esg-search/search",
                 if sp[-1] == files_type:
                     all_files.append(sp[0].split(".html")[0])
     return sorted(all_files)
+
+def region_mask(ds, region='Inner_Arctic'):
+    ds = ds.copy()
+    if 'lat' in ds.coords and 'y' in ds.dims:
+        if region in ['Inner Arctic', 'IA']:
+            region = 'Inner_Arctic'
+        if region == 'Arctic':
+            ds_subset = ds.where(ds.lat > 60)
+        elif region == 'Antarctic':
+            ds_subset = ds.where(ds.lat < -60)
+        elif region == 'Inner_Arctic':
+            df = NH_seaice_regions
+            mask = regionmask.mask_geopandas(df, ds.lon, ds.lat, overlap=False)
+            ds_subset = ds.where(mask.isin([0, 1, 2, 3, 4, 5, 6]))
+        elif isinstance(region, dict):
+            region_key = list(region.keys())[0]
+            region_values = list(region.values())[0]
+            if region_key == 'Arctic':
+                df = NH_seaice_regions
+            elif region_key == 'Antarctic':
+                df = SH_seaice_regions
+            else:
+                raise ValueError(f"Unrecognized region dict key: {region_key}")
+            mask = regionmask.mask_geopandas(df, ds.lon, ds.lat, overlap=False)
+            ds_subset = ds.where(mask.isin(region_values))
+        else:
+            # If region doesn't match anything, just return unmasked
+            ds_subset = ds
+    else:
+        print('No lat or y dim found: returning dataset')
+        ds_subset = ds  # <-- FIX: ensure it's always assigned
+
+    return ds_subset
 
 def spatial_average(ds,weight=None,keep_zeros=True,sector_mean='NH'):
     ds = ds.copy()
@@ -358,7 +392,7 @@ def int_variability_old(ds,thresh=2):
 def int_variability(ds,thresh=2,dims='member_id'):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        ds = ds.dropna('member_id','all')
+        ds = ds.dropna(dim='member_id', how='all')
         members_count = ds.member_id.groupby(ds.member_id.str.split('split','_').sel(split=0)).count()
         models = members_count.where(members_count>=thresh).dropna('member_id').member_id
         int_var = ds.groupby(ds.member_id.str.split('split','_').sel(split=0)).std(dims,ddof=1)**2
@@ -494,3 +528,39 @@ def to_monthly(ds):
     ds = ds.assign_coords(year=("time", year.data), month=("time", month.data))
     # reshape the array to (..., "month", "year")
     return ds.set_index(time=("year", "month")).unstack("time") 
+
+def force_time_to_datetime64(ds, as_month_start=False):
+    """
+    Converts ds.time to datetime64[ns], if possible.
+    Optionally rounds to start of month (useful for monthly data).
+    """
+    try:
+        time_values = ds.time.values
+
+        # Case 1: Already datetime64[ns]
+        if np.issubdtype(time_values.dtype, np.datetime64):
+            return ds
+
+        # Case 2: Convert pandas Timestamp, object, or cftime to datetime64
+        time_converted = pd.to_datetime(time_values)
+
+        # Optional: floor to month if needed
+        if as_month_start:
+            time_converted = time_converted.to_period("M").to_timestamp()
+
+        ds["time"] = ("time", time_converted)
+        return ds
+
+    except Exception as e:
+        print(f"⚠️ Failed to convert time to datetime64: {e}")
+        return ds
+
+def regrid(ds,new_grid=None,method='conservative_normed'):
+    ds_out=new_grid
+    locstream_in=False
+    skipna=True
+    extrap_method=None
+    regridder = xe.Regridder(ds, ds_out, method
+                            ,ignore_degenerate=True,extrap_method=extrap_method,periodic=True,locstream_in=locstream_in)
+    ds_new = regridder(ds,skipna=skipna)
+    return ds_new.where(ds_new.mask).chunk({'y':ds_new.y.size,'x':ds_new.x.size})
