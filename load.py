@@ -9,7 +9,7 @@ import regionmask
 import numpy as np
 import pandas as pd
 from dask import delayed,compute
-from tqdm.notebook import tqdm
+from tqdm.auto import tqdm
 import geopandas as gp
 from xmip.preprocessing import rename_cmip6, promote_empty_dims, broadcast_lonlat, replace_x_y_nominal_lat_lon, combined_preprocessing, correct_lon, parse_lon_lat_bounds, correct_coordinates, maybe_convert_bounds_to_vertex, maybe_convert_vertex_to_bounds, sort_vertex_order, fix_metadata, correct_units
 from importlib.resources import files
@@ -24,26 +24,32 @@ from pyproj import Geod
 from scipy.interpolate import griddata
 from dask.diagnostics import ProgressBar
 import intake_esgf
+import glob
 #intake_esgf.conf.set(all_indices=True) 
-intake_esgf.conf.set(all_indices=True) 
-intake_esgf.conf.set(indices={"esgf.nci.org.au":False})
-intake_esgf.conf.set(indices={"esgf.nci.org.au":False})
-intake_esgf.conf.set(indices={"esg-dn1.nsc.liu.se":False})
-intake_esgf.conf.set(indices={"esgf.ceda.ac.uk":False})
-intake_esgf.conf.set(indices={"esgf-data.dkrz.de":False})
-intake_esgf.conf.set(indices={"esgf-node.ipsl.upmc.fr":False})
-intake_esgf.conf.set(indices={"esgf-node.ornl.gov":True})
-intake_esgf.conf.set(indices={"esgf-node.llnl.gov":False})
-intake_esgf.conf.set(indices={"ESGF2-US-1.5-Catalog":True})
-intake_esgf.conf.set(indices={"anl-dev":True})
-intake_esgf.conf.set(indices={"ornl-dev":True})
-
-intake_esgf.conf["break_on_error"] = False
+#intake_esgf.conf.set(all_indices=True) 
+#intake_esgf.conf.set(indices={"esgf.nci.org.au":False})
+#intake_esgf.conf.set(indices={"esgf.nci.org.au":False})
+#intake_esgf.conf.set(indices={"esg-dn1.nsc.liu.se":False})
+#intake_esgf.conf.set(indices={"esgf.ceda.ac.uk":False})
+#intake_esgf.conf.set(indices={"esgf-data.dkrz.de":False})
+#intake_esgf.conf.set(indices={"esgf-node.ipsl.upmc.fr":False})
+#intake_esgf.conf.set(indices={"esgf-node.ornl.gov":True})
+#intake_esgf.conf.set(indices={"esgf-node.llnl.gov":False})
+#intake_esgf.conf.set(indices={"ESGF2-US-1.5-Catalog":True})
+#intake_esgf.conf.set(indices={"anl-dev":True})
+#intake_esgf.conf.set(indices={"ornl-dev":True})
+#intake_esgf.conf["break_on_error"] = False
+intake_esgf.conf.set(all_indices=True, break_on_error=False)
 from intake_esgf import ESGFCatalog
 from intake_esgf.exceptions import NoSearchResults
 from globus_sdk.services.search.errors import SearchAPIError
 from collections import ChainMap, defaultdict  
 import cftime
+from urllib.parse import urlparse
+import requests
+import tempfile
+import time
+import random
 
 def _griddata(arr, xi, method: str):
     ar1d = arr.ravel()
@@ -136,7 +142,7 @@ def calc_sit(ds):
 
 def data_path(file):
     return files('files').joinpath(file)
-    
+
 grid_CESM2 = xr.open_dataset(data_path('CESM2_grid.nc'))
 grid_ATL20_nh = xr.open_dataset(data_path('IS2_grid.nc'))
 grid_OSISAF_nh = xr.open_dataset(data_path('OSISAF_nh_grid.nc'))
@@ -170,7 +176,7 @@ def add_corners(ds):
         ds3=ds3.rename({'y_vertices':'y_b','x_vertices':'x_b'}).drop_vars(['lat_bounds','lon_bounds'])
         return ds3
 
-def convert_time(ds):
+def convert_time_old(ds):
     try:
         exp_id = ds.attrs.get("intake_esm_attrs:experiment_id") or ds.attrs.get("experiment_id")
         table_id = ds.attrs.get("table_id")
@@ -198,7 +204,7 @@ def convert_time(ds):
         #print(f"[convert_time] ⚠️ Error: {e}")
         return ds
 
-def convert_time2(ds):
+def convert_time2_old(ds):
     try:
         exp_id = ds.attrs.get("intake_esm_attrs:experiment_id") or ds.attrs.get("experiment_id")
 
@@ -238,6 +244,67 @@ def convert_time2(ds):
 
     except Exception as e:
         #print(f"[convert_time] ⚠️ Error: {e}")
+        return ds
+
+
+def sanitize_time(ds):
+    """
+    Repair time coordinate for CMIP-style datasets.
+    Works with cftime and datetime64.
+    Handles monthly and daily data.
+    """
+
+    ds = ds.copy()
+
+    if "time" not in ds.coords:
+        return ds
+
+    t = ds.time.values
+
+    try:
+        # If cftime objects, rebuild timestamps
+        if isinstance(t[0], cftime.datetime):
+            new_time = pd.to_datetime(
+                [f"{tt.year:04d}-{tt.month:02d}-{tt.day:02d}" for tt in t]
+            )
+        else:
+            new_time = pd.to_datetime(t)
+
+        ds = ds.assign_coords(time=("time", new_time))
+
+    except Exception as e:
+        print(f"[sanitize_time] ⚠️ could not convert time: {e}")
+        return ds
+
+    # Sort time
+    ds = ds.sortby("time")
+
+    # Remove duplicate timestamps
+    _, idx = np.unique(ds.time.values, return_index=True)
+    ds = ds.isel(time=np.sort(idx))
+
+    return ds
+
+def convert_time(ds):
+    try:
+        exp_id = ds.attrs.get("intake_esm_attrs:experiment_id") or ds.attrs.get("experiment_id")
+
+        if "time" in ds.coords:
+            ds = sanitize_time(ds)
+
+            if exp_id == "historical":
+                ds = ds.sel(time=slice("1850-01-01", "2014-12-31"))
+            elif exp_id == "hist-1950":
+                ds = ds.sel(time=slice("1950-01-01", "2014-12-31"))
+            elif exp_id:
+                ds = ds.sel(time=slice("2015-01-01", "2100-12-31"))
+
+        return ds
+
+    except Exception as e:
+        print(f"[convert_time] ⚠️ Error: {e}")
+        print(ds)
+        print(ds.time)
         return ds
 
 
@@ -376,7 +443,7 @@ def extract_time_range_from_url(url):
 
     # Fallback if no match
     return None, None
-    
+
 def is_time_range_incomplete(url, experiment_id):
     start, end = extract_time_range_from_url(url)
     if not start or not end:
@@ -394,10 +461,179 @@ def is_time_range_incomplete(url, experiment_id):
 
     return start > expected_start or end < expected_end
 
+BAD_HOSTS = ["diasjp.net", "esgf-data04.diasjp.net"]
+
+def _norm_url(url):
+    url = str(url).replace(".html", "")
+    if url.startswith("http://"):
+        url = "https://" + url[len("http://"):]
+    return url
+
+def _host(url):
+    try:
+        return urlparse(url).netloc.lower()
+    except Exception:
+        return ""
+
+def _basename(url):
+    try:
+        return os.path.basename(urlparse(url).path)
+    except Exception:
+        return os.path.basename(url)
+
+def _extract_urls_from_file_info(catalog, verbose=True):
+    infos = catalog._get_file_info(separator="|", quiet=not verbose)
+    urls = []
+
+    for rec in infos:
+        if not isinstance(rec, dict):
+            continue
+        for _, v in rec.items():
+            if isinstance(v, str) and ("http://" in v or "https://" in v):
+                urls.append(v)
+            elif isinstance(v, (list, tuple)):
+                for vv in v:
+                    if isinstance(vv, str) and ("http://" in vv or "https://" in vv):
+                        urls.append(vv)
+
+    # clean + dedupe + drop bad hosts
+    out = []
+    seen = set()
+    for u in urls:
+        u = _norm_url(u)
+        if u in seen:
+            continue
+        seen.add(u)
+        if any(bad in _host(u) for bad in BAD_HOSTS):
+            continue
+        out.append(u)
+
+    # prefer fileServer over dodsC
+    out = sorted(
+        out,
+        key=lambda u: (
+            0 if "/thredds/fileServer/" in u else 1,
+            _host(u),
+            u,
+        )
+    )
+    return out
+
+LOCAL_ESGF_CACHE = os.path.expanduser("~/.esgf_manual")
+
+def _local_cache_path(url):
+    rel = urlparse(url).path.lstrip("/")
+    rel = rel.replace("thredds/fileServer/", "")
+    rel = rel.replace("thredds/dodsC/", "")
+    return os.path.join(LOCAL_ESGF_CACHE, rel)
+
+def _open_local_dataset(local_path, chunks=None, engine=None, drop_variables=None, **kwargs):
+    return xr.open_dataset(
+        local_path,
+        engine=engine,
+        drop_variables=drop_variables,
+        chunks=chunks,
+        decode_cf=True,
+        use_cftime=True,
+        **kwargs,
+    )
+
+def _download_file_with_retries(url, local_path, n_retries=4, timeout=60, verbose=True):
+    os.makedirs(os.path.dirname(local_path), exist_ok=True)
+
+    # reuse good cached file
+    if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+        if verbose:
+            print(f"Using cached file: {local_path}")
+        return local_path
+
+    session = requests.Session()
+
+    for attempt in range(1, n_retries + 1):
+        tmp_path = local_path + f".part{attempt}"
+        try:
+            #if verbose:
+            #    print(f"Download attempt {attempt}/{n_retries}: {url}")
+
+            with session.get(url, stream=True, timeout=timeout) as r:
+                r.raise_for_status()
+                with open(tmp_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+
+            if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+                raise OSError("Downloaded empty file")
+
+            os.replace(tmp_path, local_path)
+
+            if verbose:
+                print(f"Downloaded OK: {local_path}")
+            return local_path
+
+        except Exception as e:
+            if verbose:
+                print(f"Download failed ({attempt}/{n_retries}): {type(e).__name__}: {e}")
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+
+            if attempt < n_retries:
+                sleep_s = (2 ** (attempt - 1)) + random.uniform(0, 1)
+                if verbose:
+                    print(f"Sleeping {sleep_s:.1f}s before retry")
+                time.sleep(sleep_s)
+
+    raise OSError(f"All download attempts failed for {url}")
+
+def _download_and_open(url, chunks=None, engine=None, drop_variables=None, n_retries=4, verbose=True, **kwargs):
+    if "/thredds/fileServer/" in url:
+        local_path = _local_cache_path(url)
+        local_path = _download_file_with_retries(
+            url,
+            local_path,
+            n_retries=n_retries,
+            verbose=verbose,
+        )
+        return _open_local_dataset(
+            local_path,
+            chunks=chunks,
+            engine=engine,
+            drop_variables=drop_variables,
+            **kwargs,
+        )
+
+    # For dodsC, try a few times too
+    last_err = None
+    for attempt in range(1, n_retries + 1):
+        try:
+            if verbose:
+                print(f"Remote open attempt {attempt}/{n_retries}: {url}")
+            return xr.open_dataset(
+                url,
+                engine=engine,
+                drop_variables=drop_variables,
+                chunks=chunks,
+                decode_cf=True,
+                use_cftime=True,
+                **kwargs,
+            )
+        except Exception as e:
+            last_err = e
+            if verbose:
+                print(f"Remote open failed ({attempt}/{n_retries}): {type(e).__name__}: {e}")
+            if attempt < n_retries:
+                sleep_s = (2 ** (attempt - 1)) + random.uniform(0, 1)
+                time.sleep(sleep_s)
+
+    raise last_err
+
 def load_from_catalog(
     catalog,
     chunks: Optional[Dict[str, int]] = {'time': 200},
-    prefer_opendap: bool = True,
+    prefer_opendap: bool = False,
     preprocess: Optional[Callable] = None,
     postprocess: Optional[Callable] = None,
     parallel: bool = True,
@@ -406,302 +642,125 @@ def load_from_catalog(
     combine: str = 'by_coords',
     concat_dim: Optional[str] = None,
     combine_by_coords_kwargs: Optional[Dict] = None,
-    combine_method: str = 'mfdataset',  # or 'manual'
+    combine_method: str = 'manual',
     max_files: Optional[int] = None,
     verbose: bool = True,
-    esgf_url = None,
+    esgf_url=None,
+    n_retries: int = 4,
     **kwargs
-) -> Optional[xr.Dataset]:
-    """
-    Load a dataset from intake-esgf/intake-esm using to_path_dict with retry + fallback logic.
-
-    Returns
-    -------
-    xr.Dataset or None
-    """
+):
     try:
-        # Get paths
-        while True:
-            try:
-                path_dict = catalog.to_path_dict(prefer_streaming=True,quiet=True)
-                break
-            except KeyError as e:
-                missing_key = str(e).strip("'")
-                #print(f"❌ Missing dataset key: {missing_key}")
-    
-                # Extract member_id from the missing key
-                match = re.search(r"\.(r\d+i\d+p\d+f\d+)\.", missing_key)
-                if match:
-                    member_id = match.group(1)
-                    #print(f"⚠️ Removing member_id: {member_id}")
-                    catalog.df = catalog.df[catalog.df["member_id"] != member_id]
-                else:
-                    print("⚠️ Could not extract member_id")
-                    #catalog.df = catalog.df[catalog.df["key"] != missing_key]
-            except AssertionError as e:
-                #path_dict = catalog.to_path_dict(prefer_streaming=False,quiet=True)
-                print(e)
-                break
-            except Exception as e:
-                #path_dict = catalog.to_path_dict(prefer_streaming=False,quiet=True)
-                print(e)
-                break
-        #path_dict = catalog.to_path_dict(prefer_streaming=prefer_opendap,quiet=True)
-        urls = list(chain.from_iterable(path_dict.values()))
-        urls = [str(u) if isinstance(u, Path) else u for u in urls]
-        urls = [url.replace(".html", "") for url in urls]
-        urls = list(dict.fromkeys(urls))
-        # Track URLs cleanly
-        final_urls = list(urls)
-        #print(final_urls)
-        
-        #if "member_id" in catalog.df.columns and len(urls) == catalog.df["member_id"].nunique():
-        if "member_id" in catalog.df.columns:
-            url_to_member = dict(zip(urls, catalog.df["member_id"].values))
-            url_to_variable = dict(zip(urls, catalog.df["variable_id"].values))
+        urls = _extract_urls_from_file_info(catalog, verbose=verbose)
 
-            seen_member_ids = set()
-            filtered_urls = [u for u in urls if ".esgf" not in u and 'SImon' not in u]
-            #filtered_urls = [u for u in urls if ".esgf" not in u]
-            for url in filtered_urls:
-                member_id = url_to_member.get(url)
-                variable_id = url_to_variable.get(url)
+        if verbose:
+            print(f"Candidate ESGF URLs: {len(urls)}")
 
-                #if member_id in seen_member_ids:
-                #    continue  # ✅ Skip repeat member_id
-
-                seen_member_ids.add(member_id)
-        
-                if is_time_range_incomplete(url, catalog.last_search["experiment_id"][0]):
-                    base_prefix = url.rsplit("/", 1)[0]
-                    print(f"⚠️ Incomplete time coverage detected for {member_id} ({variable_id}): {url}")
-                    
-                    try:
-                        # Fallback to pyesgf
-                        #conn = SearchConnection(esgf_url, distrib=False)
-                        try:
-                            #print(esgf_url)
-                            conn = SearchConnection(esgf_url, distrib=True)
-                        except Exception as e:
-                            print(f"Error creating SearchConnection: {e}")
-                
-                        # Sanitize last_search for pyesgf
-                        pyesgf_query = {
-                            k: v[0] if isinstance(v, (list, tuple)) else v
-                            for k, v in catalog.last_search.items()
-                            if v is not None and isinstance(k, str)
-                        }
-                        pyesgf_query["member_id"] = member_id
-                        pyesgf_query["variable_id"] = variable_id
-                        pyesgf_query["type"] = "File"
-                    except Exception as e:
-                        print(e) 
-        
-                    ctx = conn.new_context(**pyesgf_query, replica=None)
-                    ds_results = ctx.search()
-        
-                    file_results = []
-                    for ds_result in ds_results:
-                        try:
-                            file_ctx = ds_result.file_context()
-                            files = list(file_ctx.search())
-                            file_results.extend(files)
-                        except Exception as e:
-                            print(f"⚠️ Skipping dataset for {member_id}: {e}")
-
-                    all_urls = [
-                        f.opendap_url for f in file_results if f.opendap_url 
-                    ]
-                    #print(all_urls)
-
-                    #skip_prefix = ["http://esgf-data03.diasjp.net"]
-                    #if base_prefix not in skip_prefix:
-                    #    new_urls = [
-                    #        f.opendap_url for f in file_results
-                    #        if f.opendap_url and f.opendap_url.startswith(base_prefix)
-                    #    ]
-                    
-                    #if not new_urls:
-                    #    fallback_prefix = "https://esgf-data1.llnl.gov"
-                    #    new_urls = [
-                    #        f.opendap_url for f in file_results
-                    #        if f.opendap_url and f.opendap_url.startswith(fallback_prefix)
-                    #    ]
-                        
-                    #if len(new_urls) == 0:
-                    #    new_urls = [f.opendap_url for f in file_results if f.opendap_url]
-        
-                    # ✅ Append only new URLs
-                    before = len(final_urls)
-                    #final_urls.extend(u for u in new_urls if u not in final_urls)
-                    final_urls.extend(u for u in all_urls if u not in final_urls)
-                    added = len(final_urls) - before
-                    #print(f"🔁 Added {added} fallback URLs for {member_id}")
-        
-        # Use the full list of URLs
-        urls = final_urls
-        #urls = [url for url in urls if not any(url.startswith(prefix) for prefix in skip_prefix)]
-    
         if not urls:
-            #print("No valid dataset paths found in catalog.")
             return None
 
         if max_files:
             urls = urls[:max_files]
-        
+
         variant_pat = re.compile(r'_(r\d+i\d+p\d+f\d+)_')
         ym_pat = re.compile(r'_(\d{6})-\d{6}')
-        
+
         def get_variant(fname):
             m = variant_pat.search(fname)
             return m.group(1) if m else "unknown"
-        
+
         def get_variable(fname):
-            base = os.path.basename(fname)
-            return base.split('_')[0]  
-    
+            return _basename(fname).split('_')[0]
+
         def start_ym(fname: str) -> int:
             m = ym_pat.search(fname)
             return int(m.group(1)) if m else 999999
 
-        #def start_ym(fname):
-        #    """
-        #    Extract the start year-month from a filename or path like:
-        #    sithick_SImon_Model_ssp245_r5i1p1f1_gn_201601-201612.nc
-        #    Returns an integer like 201601 for sorting.
-        #    """
-        #    base = os.path.basename(fname)
-        #    match = re.search(r'_(\d{6})-\d{6}', base)
-        #    if match:
-        #        return int(match.group(1))
-        #    else:
-        #        return float('inf')  # Push malformed or missing-date files to the end 
-            
-        first_url = urls[0]
+        grouped = defaultdict(list)
+        for u in urls:
+            grouped[get_variant(u)].append(u)
 
-        # ✅ Zarr case
-        if first_url.endswith('.zarr') or 'zarr' in first_url:
-            ds = xr.open_zarr(first_url, chunks=chunks, **kwargs)
-            if preprocess:
-                ds = preprocess(ds)
-            if postprocess:
-                ds = postprocess(ds)
-            datasets.append(ds)
-            return datasets
+        datasets = []
 
-        # ✅ OPeNDAP or NetCDF
-        if combine_method == 'manual':
-            if verbose:
-                print(f"Opening {len(urls)} ESGF files manually")
+        for variant, variant_urls in sorted(grouped.items()):
+            by_var = defaultdict(list)
+            for u in variant_urls:
+                by_var[get_variable(u)].append(u)
 
-            grouped = defaultdict(list)
-            for f in urls:
-                grouped[get_variant(f)].append(f)
-            
-            # keep track of failures
-            datasets, failed = [], []
-            
-            for variant, variant_urls in sorted(grouped.items()):
-            
-                # ---- group those urls by variable name
-                by_var = defaultdict(list)
-                for u in variant_urls:
-                    by_var[get_variable(u)].append(u)
-            
-                var_dsets = []
-            
-                for var, var_urls in sorted(by_var.items()):
-                    var_urls = sorted(var_urls, key=start_ym)
-            
-                    time_dsets = []
-                    for url in var_urls:
+            var_dsets = []
+
+            for var, var_urls in sorted(by_var.items()):
+                # group replicas by logical file name
+                file_groups = defaultdict(list)
+                for u in var_urls:
+                    file_groups[_basename(u)].append(u)
+
+                time_dsets = []
+
+                for logical_file, candidates in sorted(file_groups.items(), key=lambda kv: start_ym(kv[0])):
+                    ds = None
+                    for url in candidates:
                         try:
-                            ds = xr.open_dataset(
+                            #if verbose:
+                            #    print("Trying", url)
+                            ds = _download_and_open(
                                 url,
+                                chunks=chunks,
                                 engine=engine,
                                 drop_variables=drop_variables,
-                                chunks=chunks,
-                                decode_cf=True,
-                                use_cftime=True,
+                                n_retries=n_retries,
                                 **kwargs,
                             )
                             if preprocess:
                                 ds = preprocess(ds)
                             if postprocess:
                                 ds = postprocess(ds)
-                            time_dsets.append(ds)
+                            break
                         except Exception as e:
-                            failed.append(url)
-                            if verbose:
-                                print(f"Failed to open {url}\n{type(e).__name__}: {e}")
-            
-                    if not time_dsets:                   # nothing opened for this variable
-                        continue
-            
-                    # concat all time-chunks for this variable
-                    var_cat = xr.concat(
-                        time_dsets,
-                        dim="time",
-                        coords="minimal",
-                        data_vars="minimal",
-                        compat="override",
-                        combine_attrs="override",
-                    )
-                    var_dsets.append(var_cat)
-            
-                if not var_dsets:                        # nothing opened for this member
+                            pass
+                            #if verbose:
+                            #    print(f"Failed: {type(e).__name__}: {e}")
+
+                    if ds is not None:
+                        time_dsets.append(ds)
+
+                if not time_dsets:
                     continue
-            
-                # --------------------------------------------------------------
-                # 4.  merge the different variables for this member
-                # --------------------------------------------------------------
-                merged = xr.merge(var_dsets, compat="override")
-            
-                datasets.append(merged)
-            
-            # ------------------------------------------------------------------
-            # 5.  done – `datasets` is a list, one Dataset per member_id
-            # ------------------------------------------------------------------
-            if not datasets:
-                return None
-            
-            return datasets            # caller can concat/merge further if desired
-        
-        else:
-            raise ValueError(f"Unknown combine_method: {combine_method}")
+
+                var_cat = xr.concat(
+                    time_dsets,
+                    dim="time",
+                    coords="minimal",
+                    data_vars="minimal",
+                    compat="override",
+                    combine_attrs="override",
+                )
+                var_dsets.append(var_cat)
+
+            if not var_dsets:
+                continue
+
+            merged = xr.merge(var_dsets, compat="override")
+            datasets.append(merged)
+
+        return datasets if datasets else None
 
     except Exception as e:
-        try:
-            ds_dict = catalog.to_dataset_dict(prefer_streaming=prefer_opendap,quiet=True,add_measures=False)
-            
-            if preprocess:
-                datasets = list(map(preprocess,ds_dict.values()))
-            
-            if postprocess:
-                datasets = list(map(postprocess,datasets))
-            
-            if not datasets:
-                #print("All files failed to open.")
-                return None
-                
-            return datasets
-            
-        except Exception as e:
-            return None
-
+        if verbose:
+            print(f"load_from_catalog failed: {type(e).__name__}: {e}")
+        return None
+        
 def load_first_valid_entry(catalog):
     catalog.remove_ensembles()
-    path_dict = catalog.to_path_dict(prefer_streaming=True,quiet=True)
-    urls = list(chain.from_iterable(path_dict.values()))
-    urls = [str(u) for u in urls]  # ensure string type
-    urls = [u.replace(".html", "") for u in urls]
-    try:
-        for url in urls:
-            ds = xr.open_dataset(url)
-            return ds
-    except Exception as e:
-        pass
+    urls = _extract_urls_from_file_info(catalog, verbose=False)
 
+    for url in urls:
+        try:
+            ds = _download_and_open(url)
+            return ds
+        except Exception:
+            pass
+
+    return None
 
 class CMIP6():
     def __init__(self, variable, experiment_id, compare_exp=None, source_id='all', sector_mean=None,sector_sum=None, members=None,time_chunks=None,
@@ -1018,10 +1077,10 @@ class CMIP6():
         ds = ds.copy()
         if 'time' in ds.variables:
             ds = convert_time(ds)
-            ds = convert_time2(ds)
+            #ds = convert_time2(ds)
             ds = update_member_id(ds)
             #if 'time' in ds.dims and all(var.chunks is None for var in ds.data_vars.values()):
-            ds = set_chunks(ds,self.chunks)
+            #ds = set_chunks(ds,self.chunks)
             ds = ds.drop_vars(['area','sector'],errors='ignore')
             #if 'units' in ds.data_vars.dtypes:
             try:
@@ -1195,7 +1254,7 @@ class CMIP6():
             weighted_sum = (ds_subset*weight).sum(['x', 'y'],min_count=1)*10**-12
             return weighted_sum
     
-    def _regrid(self,ds,sid,new_grid=None):
+    def _regrid_old(self,ds,sid,new_grid=None):
         unstr_sids = ['ICON-ESM-LR','AWI-CM-1-1-MR', 'AWI-ESM-1-1-LR']
         if sid not in unstr_sids:
             if ds.lon.isel(x=0).mean()==360 and ds.lon.isel(x=1).mean()==1.:
@@ -1239,7 +1298,83 @@ class CMIP6():
         regridder = xe.Regridder(ds, ds_out, method
                                  ,ignore_degenerate=True,extrap_method=extrap_method,periodic=True,locstream_in=locstream_in)
         ds_new = regridder(ds,skipna=skipna)
-        return ds_new.where(ds_new.mask).chunk({'y':ds_new.y.size,'x':ds_new.x.size})
+        #return ds_new.where(ds_new.mask).chunk({'y':ds_new.y.size,'x':ds_new.x.size})
+        return ds_new.where(ds_new.mask)
+
+    def _regrid(self, ds, sid, new_grid=None):
+        unstr_sids = ['ICON-ESM-LR','AWI-CM-1-1-MR', 'AWI-ESM-1-1-LR']
+        is_tas_like = self.variable in ["tas", "ts"]
+    
+        # Fix dateline wrap for structured grids
+        if sid not in unstr_sids:
+            if ds.lon.isel(x=0).mean() == 360 and ds.lon.isel(x=1).mean() == 1.:
+                ds = ds.roll(x=-1, roll_coords=True)
+    
+        ds_out = new_grid if self.new_grid is None else self.new_grid
+    
+        # -------------------------
+        # Choose method parameters
+        # -------------------------
+        if is_tas_like:
+            # tas/ts: bilinear is the right default; no mask required
+            method = "bilinear"
+            locstream_in = False
+            skipna = True
+            extrap_method = "nearest_s2d"  # or None
+    
+        elif self.method == 'bilinear' and sid not in unstr_sids:
+            # sea-ice/ocean vars with a mask
+            if "mask" in ds:
+                ds["mask"] = ds["mask"].where(ds["mask"] > 0)
+                ds["mask"].loc[dict(y=ds["mask"].y[-1])] = ds["mask"].loc[dict(y=ds["mask"].y[-1])].fillna(0)
+    
+            method = self.method
+            locstream_in = False
+            skipna = True
+            extrap_method = "nearest_s2d"  # was inverse_dist; nearest is safer
+    
+        elif self.method in ['conservative_normed','conservative'] and sid not in unstr_sids:
+            if ("lon_b" in ds.coords) and ((ds.lon_b == 180).sum() > ds.y.size):
+                ds = add_corners(ds.drop_vars(['lon_b','lat_b'], errors="ignore"))
+    
+            method = self.method
+            locstream_in = False
+            skipna = True
+            extrap_method = None
+    
+        elif sid in unstr_sids:
+            method = 'nearest_s2d'
+            locstream_in = True
+            skipna = True
+            extrap_method = None
+    
+        else:
+            method = self.method
+            locstream_in = False
+            skipna = True
+            extrap_method = None
+    
+        # -------------------------
+        # Only handle mask if present and needed
+        # -------------------------
+        if (not is_tas_like) and ("mask" in ds):
+            if ds["mask"].shape != ds.lon.shape:
+                ds["mask"] = ds["mask"].transpose("x", "y")
+    
+        regridder = xe.Regridder(
+            ds, ds_out, method,
+            ignore_degenerate=True,
+            extrap_method=extrap_method,
+            periodic=True,
+            locstream_in=locstream_in
+        )
+    
+        ds_new = regridder(ds, skipna=skipna)
+    
+        # Apply mask only for sea-ice/ocean style vars
+        if (not is_tas_like) and ("mask" in ds_new):
+            return ds_new.where(ds_new["mask"])
+        return ds_new    
 
     def _load_data(self,vids,cat,cat_esgf,tid,grid):
         if self.variable in ['sifb_d','sifb_d2','sifb_d3','sit_d','rhoi','rhoi2']:
@@ -1417,8 +1552,11 @@ class CMIP6():
                         #dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp],'member_id'
                         #        ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
                         #        for exp in self.experiment_id]
-                        dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp]
-                                ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
+                        #dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp]
+                        #        ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
+                        #        for exp in self.experiment_id]
+                        dsets = [xr.concat([ds for ds in dsets if ds.experiment_id.values[0]==exp]
+                                ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override',dim='member_id',join='outer') 
                                 for exp in self.experiment_id]
                         #print(dsets)
                         [add_tgt(ds) for ds in dsets if len(ds.data_vars)!=0]
@@ -1554,9 +1692,12 @@ class CMIP6():
                         #dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp],'member_id'
                         #    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
                         #    for exp in self.experiment_id]
-                        dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp]
-                            ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
-                            for exp in self.experiment_id]
+                        #dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp]
+                        #    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
+                        #    for exp in self.experiment_id]
+                        dsets = [xr.concat([ds for ds in dsets if ds.experiment_id.values[0]==exp]
+                            ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override',dim='member_id',join='outer') 
+                            for exp in self.experiment_id]                        
                         [add_awgt(ds) for ds in dsets if len(ds.data_vars)!=0 and ('x' and 'y' in ds.coords or sid in unstr_sids)]
                         
                     except Exception as error:
@@ -1689,8 +1830,11 @@ class CMIP6():
                         #dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp],'member_id'
                         #    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
                         #    for exp in self.experiment_id]
-                        dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp]
-                            ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
+                        #dsets = [xr.combine_by_coords([ds for ds in dsets if ds.experiment_id.values[0]==exp]
+                        #    ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
+                        #    for exp in self.experiment_id]
+                        dsets = [xr.concat([ds for ds in dsets if ds.experiment_id.values[0]==exp]
+                            ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override',dim='member_id',join='outer') 
                             for exp in self.experiment_id]
                         [add_aswgt(ds) for ds in dsets if len(ds.data_vars)!=0 and 'x' and 'y' in ds.coords]
                         
@@ -1841,7 +1985,9 @@ class CESM():
 
     def preprocess_static_vars(self,ds):
         for var in list(ds.data_vars):
-            if var not in ['hs','hi','sifb','aice','sisnthick','sithick','apeff_ai','apond_ai','siflswutop','siflswdtop','siflswdbot','uvel_d','vvel_d']:
+            if var not in ['hs','hi','sifb','aice','sisnthick','sithick','apeff_ai','apond_ai','siflswutop','siflswdtop','siflswdbot','uvel_d','vvel_d',
+                          'TREFHT','sitemptop', "sidmassgrowthbot", "sidmassgrowthwat", "sidmasssi", "sidmassmelttop", "sidmassmeltbot", "sidmasslat",
+                           "sidmassevapsubl","sidmassdyn","sndmassmelt","sndmasssnf"]:
                 ds = ds.set_coords(var)
         return ds
 
@@ -1864,6 +2010,8 @@ class CESM():
             ds=ds.rename({'aice':'sic'})
         if 'sithick' in ds.variables:
             ds=ds.rename({'sithick':'sit'})
+        if 'TREFHT' in ds.variables:
+            ds=ds.rename({'TREFHT':'tas'})
         #if 'apond_ai' in ds.variables:
         #    ds=ds.rename({'apond_ai':'simpconc'})
         if 'tmask' in ds.coords:
@@ -1981,9 +2129,13 @@ class CESM():
         except Exception as e:
             print(f"[shift_time_by_months] ⚠️ Error: {e}")
             return ds
-    
+
+    def drop_aux_lonlat(self, ds):
+        return ds.drop_vars(["zlon", "zlat", "zlon_bnds", "zlon_bnds"], errors="ignore")
+        
     def preprocessing(self,ds):
         ds = self.preprocess_static_vars(ds)
+        ds = self.drop_aux_lonlat(ds)
         ds = promote_empty_dims(ds)
         ds = correct_coordinates(ds)
         ds = self.rename(ds)
@@ -2024,36 +2176,64 @@ class CESM():
         regridder = xe.Regridder(ds, ds_out, self.method
                                 ,ignore_degenerate=True,extrap_method=extrap_method,periodic=True,locstream_in=locstream_in)
         ds_new = regridder(ds,skipna=skipna)
-        return ds_new.where(ds_new.mask).chunk({'y':ds_new.y.size,'x':ds_new.x.size})
+        #return ds_new.where(ds_new.mask).chunk({'y':ds_new.y.size,'x':ds_new.x.size})
+        if 'mask' in ds_new.coords:
+            return ds_new.where(ds_new.mask)
+        else:
+            return ds_new
+    
+    def _open_vars(self, vars_to_load):
+        paths = []
+        for var in vars_to_load:
+            paths.extend(glob.glob(f"{self.data_path}*{var}*.nc"))
+    
+        if not paths:
+            raise FileNotFoundError(f"No files found for variables: {vars_to_load}")
+    
+        xr_dict = {
+            'coords': 'minimal',
+            'data_vars': 'minimal',
+            'compat': 'override',
+            'combine_attrs': 'override',
+        }
+    
+        ds = xr.open_mfdataset(
+            sorted(paths),
+            chunks={'time': self.time_chunks},
+            decode_cf=True,
+            use_cftime=True,
+            preprocess=self.preprocessing,
+            **xr_dict
+        )
+        return ds    
 
     def load_data(self):
         xr_dict = {'coords':'minimal','data_vars':'minimal','compat':'override','combine_attrs':'override'}
-        if self.variable in ['sithick','aice','sisnthick','siflswutop','siflswdtop','siflswdbot','uvel_d','vvel_d']:
+        if self.variable in ['sifb','aice','sisnthick','sithick','siflswutop','siflswdtop','siflswdbot','uvel_d','vvel_d',
+                          'TREFHT','sitemptop', "sidmassgrowthbot", "sidmassgrowthwat", "sidmasssi", "sidmassmelttop", "sidmassmeltbot", "sidmasslat",
+                           "sidmassevapsubl","sidmassdyn","sndmassmelt","sndmasssnf"]:
             ds = xr.open_mfdataset(self.data_path+'*{}*.nc'.format(self.variable)
-                               ,chunks={'time':1}
+                               ,chunks={'time':self.time_chunks}
                             , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
-            ds = ds.chunk({'time': self.time_chunks})
+            #ds = ds.chunk({'time': self.time_chunks})
         elif self.variable in ['hi','hs']:
             ds = xr.open_mfdataset(self.data_path+'*.nc'
-                               ,chunks={'time':1}
+                               ,chunks={'time':self.time_chunks}
                             , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
-            ds = ds.chunk({'time': self.time_chunks})
+            #ds = ds.chunk({'time': self.time_chunks})
             ds = self.calc_sit(ds)
             ds = self.calc_snt(ds)
-        elif self.variable in ['sifb_d']:
-            ds = xr.open_mfdataset(self.data_path+'*.nc'
-                               ,chunks={'time':1}
-                            , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
-            ds = ds.chunk({'time': self.time_chunks})
-            if 'hi' in ds.data_vars:
+        elif self.variable == 'sifb_d':
+            ds = self._open_vars(['sithick', 'sisnthick', 'aice'])
+            if 'hi' in ds.data_vars: #not needed unless sithick and sisnthick are missing, then use hi/hs and convert 
                 ds = self.calc_sit(ds)
                 ds = self.calc_snt(ds)
             ds = self.calc_freeboard(ds)
         elif self.variable in ['apond_ai','apeff_ai']:
             ds = xr.open_mfdataset(self.data_path+'*{}*.nc'.format(self.variable)
-                               ,chunks={'time':1}
+                               ,chunks={'time':self.time_chunks}
                             , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
-            ds = ds.chunk({'time': self.time_chunks})
+            #ds = ds.chunk({'time': self.time_chunks})
             ds = self.calc_simpconc(ds)
         else:
             print('variable not available')
@@ -2080,6 +2260,8 @@ class CESM():
             self.variable = 'sit'
         if self.variable=='hs':
             self.variable = 'snt'
+        if self.variable=='TREFHT':
+            self.variable = 'tas'
         
             
         keep_coords = ['experiment_id','member_id','lon','lat','x','y','mask','areacello','time']
