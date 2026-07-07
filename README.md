@@ -8,7 +8,12 @@ Code repository for the paper:
 
 This repository contains the data loading, processing, analysis, and figure generation code used to compare Arctic melt pond concentrations from six CMIP6 models against satellite observations from the Melt Pond Detection Algorithm version 2 (MPD2) applied to Sentinel-3 OLCI data for 2017–2025. The analysis quantifies regional biases in modeled melt pond coverage and examines their implications for sea ice–albedo feedbacks and summer sea ice projections.
 
+Regional bias, 2017–2025 (multi-model mean minus MPD2 observations):
+
+June
 ![CMIP6 melt pond concentration bias vs. MPD2 observations, June 2017–2025](figures/CMIP6-melt-pond-diff_2017-2025_June_obs-unc.png)
+
+July
 ![CMIP6 melt pond concentration bias vs. MPD2 observations, July 2017–2025](figures/CMIP6-melt-pond-diff_2017-2025_July_obs-unc.png)
 
 ## Environment Setup
