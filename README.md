@@ -8,26 +8,55 @@ Code repository for the paper:
 
 This repository contains the data loading, processing, analysis, and figure generation code used to compare Arctic melt pond concentrations from six CMIP6 models against satellite observations from the Melt Pond Detection Algorithm version 2 (MPD2) applied to Sentinel-3 OLCI data for 2017–2025. The analysis quantifies regional biases in modeled melt pond coverage and examines their implications for sea ice–albedo feedbacks and summer sea ice projections.
 
-## Getting Started
+![CMIP6 melt pond concentration bias vs. MPD2 observations, June 2017–2025](figures/CMIP6-melt-pond-diff_2017-2025_June_obs-unc.png)
+![CMIP6 melt pond concentration bias vs. MPD2 observations, July 2017–2025](figures/CMIP6-melt-pond-diff_2017-2025_July_obs-unc.png)
 
-> **Full setup instructions coming soon.**
-> This will cover conda/mamba and pip (uv) environment setup, Jupyter kernel registration, and CryoCloud-specific notes.
+## Environment Setup
 
-In the meantime, see the [**Environment**](#environment) section for key dependencies. Each notebook also installs required packages at runtime via `%pip install`.
+### JupyterHub / existing conda environment
+
+If you are working in a shared JupyterHub where the base environment already has most scientific packages (`numpy`, `xarray`, `dask`, `geopandas`, etc.), install the missing packages with pip:
+
+```bash
+pip install cf-xarray xesmf esgf-pyclient intake-esgf globus-sdk cmocean xmip beautifulsoup4
+```
+
+### Fresh install: conda/mamba (recommended)
+
+`xesmf` and `cartopy` have binary dependencies that conda resolves more reliably than pip. Mamba is a faster drop-in replacement for conda.
+
+```bash
+mamba env create -f environment.yml   # or: conda env create -f environment.yml
+conda activate better-sea-ice-melt-projections
+python -m ipykernel install --user --name better-sea-ice-melt-projections --display-name "better-sea-ice-melt-projections"
+```
+
+Then restart JupyterHub/JupyterLab and select the `better-sea-ice-melt-projections` kernel.
+
+### Fresh install: pip/uv
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install -r requirements.txt
+python -m ipykernel install --user --name better-sea-ice-melt-projections --display-name "better-sea-ice-melt-projections"
+```
 
 ## Repository Structure
 
 ```
 .
 ├── load.py                       # Data loading module (CMIP6, CESM2, grids, derived variables)
-├── functions.py                  # Analysis utilities (spatial averaging, ensemble statistics, regridding)
+├── functions.py                  # Analysis utilities (spatial averaging, ensemble statistics, regridding, plotting)
 ├── CMIP6_load.ipynb              # Notebook: load and regrid CMIP6 model output
 ├── CESM_load.ipynb               # Notebook: load and regrid CESM2 Large Ensemble output
 ├── Obs_load.ipynb                # Notebook: load and regrid MPD2, CPOM, SWJTU, and ASI observations
 ├── CMIP6_MPD2_comp_figures.ipynb # Notebook: generate paper figures (CMIP6 vs. MPD2 comparisons)
 ├── Obs_melt_comp_figures.ipynb   # Notebook: observational dataset comparisons
-├── save_upload_datasets.ipynb    # Notebook: prepare datasets and upload to S3 as NetCDF or zarr
-├── upload_nc_to_s3.py            # Script: upload a local .nc file to S3 as NetCDF or zarr
+├── save_upload_datasets.py       # Script: prepare datasets and save locally or publish to S3 as zarr
+├── environment.yml               # Conda/mamba environment specification
+├── requirements.txt              # Pip/uv package requirements
 └── files/                        # Supporting grid, area, and region mask files
 ```
 
@@ -36,10 +65,9 @@ In the meantime, see the [**Environment**](#environment) section for key depende
 Core data loading module. Key components:
 
 - **`CMIP6` class** — loads CMIP6 model output from ESGF (via OPeNDAP) and the Pangeo cloud catalog, applies preprocessing (coordinate standardization, time conversion, chunking), and handles regridding to common analysis grids.
-- **`CESM` class** — specialized loader for CESM2 Large Ensemble data.
+- **`CESM` class** — specialized loader for CESM2 Large Ensemble data, either from CryoCloud shared storage or streamed via THREDDS OPeNDAP (`opendap_experiment`, `opendap_time_range`).
 - **Derived variable registry** — computes additional variables on-the-fly: sea ice freeboard (`sifb_d`, `sifb_d2`, `sifb_d3`), true ice thickness (`sit_d`), and ice density (`rhoi`, `rhoi2`).
 - **Grid references** — pre-loaded OSISAF EASE2 NH/SH grids, ATL20 polar stereographic grids, NSIDC sea ice regions, and NSIDC cell-area files.
-- **`add_corners`** — adds lat/lon corner coordinates needed for conservative regridding with xESMF.
 - **`interpolate_na`** — fills NaN values along a dimension using nearest-neighbor or linear interpolation via `scipy.griddata`.
 - **`calc_areacello`** — computes grid cell areas from lat/lon corner coordinates.
 
@@ -51,7 +79,9 @@ Analysis utility functions. Key components:
 - **`spatial_average`** — area-weighted spatial averaging with optional sector selection and regional masking.
 - **`composite_coverage_fraction`** — computes time-windowed coverage fraction composites (e.g., 8-day) for sparse datasets.
 - **`region_mask`** — applies NSIDC-0780 sea ice region masks (e.g., `Inner_Arctic`, `Beaufort_Sea`).
+- **`add_corners`** — adds lat/lon corner coordinates needed for conservative regridding with xESMF.
 - **`regrid`** — regrids datasets between grids using xESMF (default: conservative normalized).
+- **`scale_coords_to_meters`** — converts `x`/`y` coordinates from km to m for plotting.
 - **`calc_anom`** — computes anomalies from climatology with optional standardization and linear detrending.
 - **`linear_detrend_xarray`** — removes a linear trend along a dimension using least-squares fitting.
 - **`ensemble_mean` / `ensemble_std` / `ensemble_count`** — compute ensemble statistics across models/members.
@@ -63,7 +93,7 @@ Analysis utility functions. Key components:
 - **MODIS helpers** (`add_time_from_filename`, `time_from_modis_fname`, `open_modis_mp`) — parse filenames and open MODIS melt pond datasets.
 - **`compute_stats`, `bootstrap_point_slope`, `bootstrap_obs_slope`** — slope statistics and bootstrap significance testing for model–observation comparisons.
 - **`flatten_pair_to_df`, `add_sic_bins`, `percent_series`** — reshape and bin melt pond / SIC data for grouped analysis.
-- **Plotting utilities** (`plot_group`, `plot_bootstrap_slope_grid`, `fill_between_bootstrap`, `plot_model_annual_cycle`, `plot_bias_histogram`, `get_pond_scheme`, `darken`) — reusable figure components used in the figures notebooks.
+- **Plotting utilities** (`plot_group`, `plot_bootstrap_slope_grid`, `fill_between_bootstrap`, `plot_raw_panel`, `plot_anomaly_panel`, `darken`) — reusable figure components used in the figures notebooks.
 
 ### `CMIP6_load.ipynb`
 
@@ -78,21 +108,23 @@ Loads and preprocesses CMIP6 model output:
 
 Loads and preprocesses CESM2 Large Ensemble output:
 
-- Loads melt pond concentration (`apeff_ai`), sea ice thickness, concentration, snow thickness, and shortwave flux variables from CryoCloud shared storage.
+- Loads melt pond concentration (`apeff_ai`), sea ice thickness, concentration, snow thickness, and shortwave flux variables, either from CryoCloud shared storage (`load_locally = True`) or streamed via THREDDS OPeNDAP (`load_opendap = True`).
 - Regrids to the EASE2 25 km Northern Hemisphere grid.
 
 ### `Obs_load.ipynb`
 
-Loads and preprocesses observational melt pond and sea ice datasets:
+Loads and preprocesses observational melt pond and sea ice datasets for a given `year`:
 
-- Downloads ASI-AMSR2 sea ice concentration and regrids to the EASE2 25 km NH grid.
+- Downloads and regrids MPD2 (Sentinel-3 OLCI) daily melt pond data from the native 12.5 km polar stereographic grid to the EASE2 25 km NH grid. MPD1 loading code is retained in a commented block but is no longer used.
+- Downloads and regrids ASI-AMSR2 sea ice concentration from the native 6.25 km polar stereographic grid to the EASE2 25 km NH grid.
 - Loads and regrids CPOM MODIS melt pond observations.
 - Loads and regrids Southwest Jiaotong University (SWJTU) MODIS melt pond observations.
-- Provides commented-out code for regenerating regridded MPD2 and MPD1 files from native grids.
+
+Each dataset has its own sub-section — run only the sub-section(s) you need.
 
 ### `CMIP6_MPD2_comp_figures.ipynb`
 
-Generates the main paper figures comparing CMIP6 models with MPD2 satellite observations:
+Generates the main paper figures comparing CMIP6 models with MPD2 satellite observations. Reads the published, regridded datasets directly from S3 (anonymous access) rather than local files — see [`save_upload_datasets.py`](#save_upload_datasetspy) below.
 
 - Spatial maps of melt pond observations and multi-model mean.
 - Mean annual cycles of snow (over sea ice), ice volume, and melt pond area.
@@ -103,35 +135,31 @@ Generates the main paper figures comparing CMIP6 models with MPD2 satellite obse
 - Albedo and transmittance correlations.
 - Melt pond anomalies and their relationship to seasonal sea ice area loss.
 
+**Resource requirements:** takes ~15 minutes to run end-to-end on a CryoCloud instance with 16 vCPUs and a ~60 GB memory allocation, and uses roughly 30 GB of memory at peak, since it `.compute()`s full multi-model, multi-member CMIP6/CESM2 ensembles into memory rather than operating lazily on Dask arrays. Running this notebook and `Obs_melt_comp_figures.ipynb` at the same time (or alongside other memory-heavy notebooks) in one session can exceed available memory — run them one at a time, or restart the kernel between them.
+
 ### `Obs_melt_comp_figures.ipynb`
 
-Generates figures comparing multiple melt pond observation datasets (MPD2, CPOM MODIS, SWJTU MODIS), including spatial masking for data quality and cross-dataset consistency checks.
+Generates figures comparing multiple melt pond observation datasets (MPD2, CPOM MODIS, SWJTU MODIS), including spatial masking for data quality and cross-dataset consistency checks. Like the CMIP6 comparison notebook, it reads the published datasets from S3 rather than local files.
 
-### `save_upload_datasets.ipynb`
+### `save_upload_datasets.py`
 
-Prepares all datasets used in the figures notebooks and publishes them to S3:
+Prepares all datasets used in the figures notebooks and saves or uploads them:
 
-- Loads MPD2, MODIS CPOM, MODIS SWJTU, and ASI-AMSR2 SIC from CryoCloud shared storage.
-- Loads CMIP6 melt variables per model (melt pond concentration, sea ice thickness, snow thickness, transmittance, albedo).
+- Loads MPD2, MODIS CPOM, MODIS SWJTU, and ASI-AMSR2 SIC (produced by `Obs_load.ipynb`) and per-model CMIP6/CESM2 melt variables (produced by `CMIP6_load.ipynb` and `CESM_load.ipynb`) from CryoCloud shared storage.
 - Sets standardized metadata attributes (title, dataset, time period, grid, regridding method, source references) on each dataset.
-- Saves datasets locally as `.nc` (`save_nc_locally = True`) or uploads directly to S3 as consolidated Zarr stores (`upload_zarr_to_s3 = True`).
-- Requires active AWS credentials; use `aws sso login --profile smdc-sso` before running the upload cells.
+- Can save the finished datasets locally as `.nc`, and/or publish them to S3 as consolidated Zarr stores — this is what the comparison figures notebooks read from.
 
-### `upload_nc_to_s3.py`
+```bash
+python save_upload_datasets.py --save           # save locally as .nc
+python save_upload_datasets.py --upload         # upload to S3 as consolidated zarr
+python save_upload_datasets.py --save --upload  # both
 
-Command-line script for uploading a local `.nc` file to S3:
-
-```
-# Upload as raw NetCDF
-python upload_nc_to_s3.py files/data.nc s3://bucket/path/data.nc
-
-# Convert and upload as zarr store
-python upload_nc_to_s3.py files/data.nc s3://bucket/path/data.zarr --zarr
+# Override paths/bucket:
+python save_upload_datasets.py --melt-path /path/to/melt/ --local-save-path /path/to/out/
+python save_upload_datasets.py --upload --bucket my-bucket --profile my-aws-profile
 ```
 
-- `--zarr` — converts the file to a consolidated Zarr store before uploading.
-- `--profile` — AWS credentials profile to use (default: `temp-session`).
-- Requires active AWS credentials; on CryoCloud run `./get_aws_temp_creds.sh` first.
+Requires active AWS credentials for `--upload`; run `aws sso login --profile smdc-sso` first. Run with no flags to just build the datasets in memory without saving/uploading (e.g., for interactive use).
 
 ## CMIP6 Models
 
@@ -171,19 +199,3 @@ Six models with explicit melt pond schemes are analyzed:
 | `plausibility-index_2018-2025_subset_7yr-window.nc` | Plausibility index for model subset (2018–2025) |
 | `plausibility_petty-2025_melt-models-subset.nc` | Plausibility index from Petty et al. (2025) for model subset |
 | `min_members_per_member_id.nc` | Minimum ensemble member counts per model |
-
-## Environment
-
-The notebooks are designed to run on [CryoCloud](https://cryointhecloud.com/), a JupyterHub environment for cryosphere science. Each notebook installs required packages at the top via `%pip install`.
-
-Key dependencies:
-
-- `xarray`, `numpy`, `pandas`, `dask`
-- `xesmf` — regridding
-- `cf_xarray` — CF convention handling
-- `xmip` — CMIP6 preprocessing
-- `intake`, `intake-esm`, `intake-esgf` — CMIP6 catalog access
-- `esgf-pyclient` — ESGF search
-- `regionmask`, `geopandas` — spatial masking
-- `cartopy`, `matplotlib`, `cmocean`, `seaborn` — visualization
-- `scipy`, `pyproj` — interpolation and projections

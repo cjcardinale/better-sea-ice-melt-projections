@@ -17,7 +17,8 @@ import os
 import warnings
 from pyesgf.search import SearchConnection
 warnings.filterwarnings('ignore')
-from io import StringIO  
+from functions import add_corners
+from io import StringIO
 import sys
 from copy import deepcopy
 from pyproj import Geod
@@ -25,9 +26,7 @@ from scipy.interpolate import griddata
 from dask.diagnostics import ProgressBar
 import intake_esgf
 import glob
-#intake_esgf.conf.set(all_indices=True) 
-#intake_esgf.conf.set(all_indices=True) 
-#intake_esgf.conf.set(indices={"esgf.nci.org.au":False})
+#intake_esgf.conf.set(all_indices=True)
 #intake_esgf.conf.set(indices={"esgf.nci.org.au":False})
 #intake_esgf.conf.set(indices={"esg-dn1.nsc.liu.se":False})
 #intake_esgf.conf.set(indices={"esgf.ceda.ac.uk":False})
@@ -50,6 +49,14 @@ import requests
 import tempfile
 import time
 import random
+import xml.etree.ElementTree as ET
+
+# THREDDS OPeNDAP endpoint for CESM2-LE ice monthly time-series files
+_CESM2LE_THREDDS_BASE = "https://tds.gdex.ucar.edu/thredds"
+_CESM2LE_THREDDS_PATH = "/files/d651056/CESM2-LE/ice/proc/tseries/month_1"
+
+# Session-level cache for THREDDS HTML catalog pages (keyed by URL)
+_THREDDS_CATALOG_CACHE: dict = {}
 
 def _griddata(arr, xi, method: str):
     ar1d = arr.ravel()
@@ -109,7 +116,7 @@ def calc_freeboard2(ds):
     return ds
 
 @dvr.register(variable='sifb_d3', query={'variable_id': ['sithick','sisnthick']})
-def calc_freeboard(ds):
+def calc_freeboard3(ds):
     rho_w = 1026 #kg/m3
     rho_i = 916 #kg/m3
     rho_sn = 330 #kg/m3
@@ -152,29 +159,6 @@ NH_seaice_regions = gp.read_file(data_path('NSIDC-0780_SeaIceRegions_NH_v1.0.shp
 SH_seaice_regions =gp.read_file(data_path('NSIDC-0780_SeaIceRegions_SH-NASA_v1.0.shp'))
 ATL20_area_NH = xr.open_dataset(data_path('NSIDC0771_CellArea_PS_N25km_v1.0.nc')).cell_area
 ATL20_area_SH = xr.open_dataset(data_path('NSIDC0771_CellArea_PS_S25km_v1.0.nc')).cell_area
-
-def add_corners(ds):
-        ds2 = ds.copy()
-        ds3 = ds.copy()
-        if ds.lon.min()>=0:
-            ds2['lon'] = ds.lon-180
-            ds3['lon'] = ds.lon-180
-            lon_correction = 180
-        else:
-            lon_correction = 0 
-        ds2['lon'] = ds2.lon.where(ds2.lon>0)
-        ds3['lon'] = ds3.lon.where(ds3.lon<0)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            ds2 = ds2.cf.add_bounds(['lon','lat'])
-            ds3 = ds3.cf.add_bounds(['lon','lat'])
-        ds3['lon_bounds'] = ds2.lon_bounds.fillna(0) + ds3.lon_bounds.fillna(0) + lon_correction
-        ds3['lon'] = ds.lon
-        lat_corners = cfxr.bounds_to_vertices(ds3.lat_bounds.chunk(dict(bounds=-1,y=-1,x=-1)), "bounds", order=None)
-        lon_corners = cfxr.bounds_to_vertices(ds3.lon_bounds.chunk(dict(bounds=-1,y=-1,x=-1)), "bounds", order=None)
-        ds3=ds3.assign_coords(lon_b=lon_corners, lat_b=lat_corners)
-        ds3=ds3.rename({'y_vertices':'y_b','x_vertices':'x_b'}).drop_vars(['lat_bounds','lon_bounds'])
-        return ds3
 
 def convert_time_old(ds):
     try:
@@ -748,7 +732,7 @@ def load_from_catalog(
         if verbose:
             print(f"load_from_catalog failed: {type(e).__name__}: {e}")
         return None
-        
+
 def load_first_valid_entry(catalog):
     catalog.remove_ensembles()
     urls = _extract_urls_from_file_info(catalog, verbose=False)
@@ -1308,7 +1292,7 @@ class CMIP6():
         # Fix dateline wrap for structured grids
         if sid not in unstr_sids:
             if ds.lon.isel(x=0).mean() == 360 and ds.lon.isel(x=1).mean() == 1.:
-                ds = ds.roll(x=-1, roll_coords=True)
+                ds = ds.roll(x=-1, roll_coords=True)        
     
         ds_out = new_grid if self.new_grid is None else self.new_grid
     
@@ -1334,7 +1318,16 @@ class CMIP6():
             extrap_method = "nearest_s2d"  # was inverse_dist; nearest is safer
     
         elif self.method in ['conservative_normed','conservative'] and sid not in unstr_sids:
-            if ("lon_b" in ds.coords) and ((ds.lon_b == 180).sum() > ds.y.size):
+            # More robust seam detection
+            if ("lon_b" in ds.coords) and ((np.abs(ds.lon_b - 180) < 0.5).sum() > ds.y.size):
+                # Find seam location robustly and roll to edge before add_corners
+                lon_diff = np.abs(ds.lon.diff('x'))
+                seam_by_row = lon_diff.argmax('x')
+                seam_x = int(seam_by_row.mean('y').round().values)
+                if self.verbose and (np.abs(seam_by_row - seam_x) > 2).any().compute():
+                    tqdm.write(f"[seam] source_id={sid}: seam column varies across rows; "
+                               "single-roll fix may be inaccurate")
+                ds = ds.roll(x=-(seam_x + 1), roll_coords=True)
                 ds = add_corners(ds.drop_vars(['lon_b','lat_b'], errors="ignore"))
     
             method = self.method
@@ -1969,7 +1962,8 @@ def shift_and_convert_time(ds, delta_years=1700):
 
 class CESM():
     def __init__(self,variable, source_id='CESM2-LENS', sector_mean=None,sector_sum=None,time_chunks=200, shift_years=None,shift_months=-1,
-                 new_grid=None, method='conservative_normed',sic_mask=None,verbose=False,data_path='/'):
+                 new_grid=None, method='conservative_normed',sic_mask=None,verbose=False,data_path='/',
+                 opendap_forcing='cmip6', opendap_experiment=None, opendap_time_range=None):
         #at the moment, there is no ability to take spatial averages and sums here, but maybe there will be a need to add in the future
         self.variable = variable
         self.source_id = source_id
@@ -1982,12 +1976,15 @@ class CESM():
         self.verbose = verbose
         self.shift_years = shift_years
         self.shift_months = shift_months
+        self.opendap_forcing = opendap_forcing      # 'cmip6' or 'smbb'
+        self.opendap_experiment = opendap_experiment  # 'BHIST', 'BSSP370', or None (both)
+        self.opendap_time_range = opendap_time_range  # (start_year, end_year) or None
 
     def preprocess_static_vars(self,ds):
         for var in list(ds.data_vars):
             if var not in ['hs','hi','sifb','aice','sisnthick','sithick','apeff_ai','apond_ai','siflswutop','siflswdtop','siflswdbot','uvel_d','vvel_d',
                           'TREFHT','sitemptop', "sidmassgrowthbot", "sidmassgrowthwat", "sidmasssi", "sidmassmelttop", "sidmassmeltbot", "sidmasslat",
-                           "sidmassevapsubl","sidmassdyn","sndmassmelt","sndmasssnf"]:
+                           "sidmassevapsubl","sidmassdyn","sndmassmelt","sndmasssnf","sndmassubl",'sifllwdtop','sidmassth']:
                 ds = ds.set_coords(var)
         return ds
 
@@ -2042,17 +2039,15 @@ class CESM():
     def _standardize_experiment_id(self,casename):
         exp = self._extract_experiment_id(casename)
         if exp:
-            match = re.search(r"(SSP\d{3})", exp.upper())
-            return match.group(1).lower() if match else exp.lower()
+            exp_upper = exp.upper()
+            match = re.search(r"(SSP\d{3})", exp_upper)
+            if match:
+                return match.group(1).lower()
+            if exp_upper.startswith("BHIST"):
+                return "historical"
+            return exp.lower()
         return None
     
-    def update_member_id(self,ds):
-        ds = ds.expand_dims({'member_id':[self.source_id+'_'+self._extract_member_number(ds.attrs['title'])]})    
-        ds['member_id'] = ds.member_id.astype('<U25')
-        ds = ds.expand_dims({'experiment_id':[self._standardize_experiment_id(ds.attrs['title'])]})
-        ds['experiment_id'] = ds.experiment_id.astype('<U10')
-        return ds
-
     def update_member_id(self, ds):
         # Use the real filename from encoding
         filename = os.path.basename(ds.encoding.get('source', ''))
@@ -2132,7 +2127,160 @@ class CESM():
 
     def drop_aux_lonlat(self, ds):
         return ds.drop_vars(["zlon", "zlat", "zlon_bnds", "zlon_bnds"], errors="ignore")
-        
+
+    # ── OPeNDAP / THREDDS helpers ──────────────────────────────────────────────
+
+    def _data_path_valid(self) -> bool:
+        """Return True if data_path (used as a glob prefix) matches files for self.variable."""
+        if not self.data_path:
+            return False
+        return bool(glob.glob(f"{self.data_path}*{self.variable}*.nc"))
+
+    def _in_time_range(self, filename: str) -> bool:
+        """Return True if the file's time range overlaps with opendap_time_range."""
+        if self.opendap_time_range is None:
+            return True
+        m = re.search(r'\.(\d{6})-(\d{6})\.nc$', filename)
+        if not m:
+            return True  # can't determine, include it
+        file_start = int(m.group(1))   # YYYYMM
+        file_end   = int(m.group(2))   # YYYYMM
+        req_start  = int(self.opendap_time_range[0]) * 100 + 1
+        req_end    = int(self.opendap_time_range[1]) * 100 + 12
+        return file_start <= req_end and file_end >= req_start
+
+    def _list_opendap_urls(self, variable: str = None) -> list:
+        """
+        List OPeNDAP URLs for `variable` by scraping the THREDDS HTML catalog.
+
+        Scraping HTML is more reliable than parsing the catalog XML, which uses
+        a DatasetScan stub that doesn't embed child datasets in the XML response.
+
+        Files are stored under month_1/{variable}/ — e.g.
+        month_1/sidmassth/b.e21.BHISTcmip6.f09_g17.LE2-1011.001.cice.h.sidmassth.185001-185912.nc
+        """
+        var = variable if variable is not None else self.variable
+        forcing = self.opendap_forcing.lower()
+        exclude = 'smbb' if forcing == 'cmip6' else 'cmip6'
+        experiment = self.opendap_experiment  # 'BHIST', 'BSSP370', or None
+
+        var_path = f"{_CESM2LE_THREDDS_PATH}/{var}"
+        catalog_url = f"{_CESM2LE_THREDDS_BASE}/catalog{var_path}/catalog.html"
+
+        if catalog_url not in _THREDDS_CATALOG_CACHE:
+            last_err = None
+            for attempt in range(1, 5):
+                try:
+                    resp = requests.get(catalog_url, timeout=120)
+                    resp.raise_for_status()
+                    _THREDDS_CATALOG_CACHE[catalog_url] = resp.text
+                    break
+                except Exception as e:
+                    last_err = e
+                    if attempt < 4:
+                        time.sleep(2 ** attempt)
+            else:
+                raise last_err
+        html = _THREDDS_CATALOG_CACHE[catalog_url]
+
+        # Extract all .nc filenames from the HTML page
+        all_nc = sorted(set(re.findall(r'[^\s"<>/]+\.nc', html)))
+
+        urls = []
+        for name in all_nc:
+            if (var in name
+                    and forcing in name
+                    and exclude not in name
+                    and (experiment is None or experiment in name)
+                    and self._in_time_range(name)):
+                urls.append(f"{_CESM2LE_THREDDS_BASE}/dodsC{var_path}/{name}")
+
+        if not urls and self.verbose:
+            has_var     = [n for n in all_nc if var in n]
+            has_forcing = [n for n in has_var if forcing in n and exclude not in n]
+            print(f"  [OPeNDAP] catalog (HTML): {catalog_url}")
+            print(f"  [OPeNDAP] .nc files found in page   : {len(all_nc)}")
+            print(f"  [OPeNDAP] contain '{var}'            : {len(has_var)}")
+            print(f"  [OPeNDAP] match forcing '{forcing}'  : {len(has_forcing)}")
+            print(f"  [OPeNDAP] match experiment '{experiment}': "
+                  f"{len([n for n in has_forcing if experiment is None or experiment in n])}")
+            if has_var and not has_forcing:
+                labels = sorted({n.split('.')[2] for n in has_var if '.' in n})
+                print(f"  [OPeNDAP] experiment labels found: {labels}")
+                print(f"  [OPeNDAP] hint: try opendap_forcing='smbb'")
+            if has_forcing and experiment:
+                labels = sorted({n.split('.')[2] for n in has_forcing if '.' in n})
+                print(f"  [OPeNDAP] experiment labels after forcing filter: {labels}")
+                print(f"  [OPeNDAP] hint: try opendap_experiment='BHIST' or 'BSSP370'")
+
+        return sorted(urls)
+
+    def inspect_catalog(self, variable: str = None) -> None:
+        """Print filenames found in the THREDDS HTML catalog for debugging."""
+        var = variable if variable is not None else self.variable
+        url = (f"{_CESM2LE_THREDDS_BASE}/catalog"
+               f"{_CESM2LE_THREDDS_PATH}/{var}/catalog.html")
+        resp = requests.get(url, timeout=60)
+        print(f"Status: {resp.status_code}  URL: {url}\n")
+        names = sorted(set(re.findall(r'[^\s"<>/]+\.nc', resp.text)))
+        print(f"Found {len(names)} .nc filenames:")
+        for n in names[:20]:
+            print(f"  {n}")
+        if len(names) > 20:
+            print(f"  ... ({len(names) - 20} more)")
+
+    def _open_via_opendap(self, variable: str = None) -> xr.Dataset:
+        """Open CESM2-LE files for `variable` via OPeNDAP using the THREDDS catalog."""
+        var = variable if variable is not None else self.variable
+        # Force verbose diagnostics on this call so the filter counts print on failure
+        _prev_verbose, self.verbose = self.verbose, True
+        urls = self._list_opendap_urls(variable=var)
+        self.verbose = _prev_verbose
+        if not urls:
+            raise FileNotFoundError(
+                f"No CESM2-LE OPeNDAP files found for variable '{var}' "
+                f"with forcing='{self.opendap_forcing}'. "
+                f"See diagnostic output above."
+            )
+        if self.verbose:
+            print(f"  OPeNDAP: opening {len(urls)} files sequentially for '{var}'")
+        xr_kw = {
+            'coords': 'minimal', 'data_vars': 'minimal',
+            'compat': 'override', 'combine_attrs': 'override',
+        }
+
+        datasets = []
+        for url in (pbar := tqdm(urls, desc=f"OPeNDAP {var}", unit="file", leave=False)):
+            pbar.set_postfix_str(os.path.basename(url)[:40])
+            for attempt in range(1, 5):
+                try:
+                    ds = xr.open_dataset(
+                        url,
+                        chunks={'time': self.time_chunks},
+                        decode_cf=True,
+                        use_cftime=True,
+                        engine='netcdf4',
+                    )
+                    ds = self.preprocessing(ds)
+                    datasets.append(ds)
+                    break
+                except Exception as e:
+                    if attempt < 4:
+                        if self.verbose:
+                            print(f"  Retry {attempt}/4 for {os.path.basename(url)}: "
+                                  f"{type(e).__name__}")
+                        time.sleep(2 ** attempt)
+                    elif self.verbose:
+                        print(f"  Warning: skipping {os.path.basename(url)} "
+                              f"after 4 attempts: {type(e).__name__}: {e}")
+
+        if not datasets:
+            raise OSError(f"No files could be opened for variable '{var}'")
+
+        return xr.combine_by_coords(datasets, **xr_kw)
+
+    # ── end OPeNDAP helpers ────────────────────────────────────────────────────
+
     def preprocessing(self,ds):
         ds = self.preprocess_static_vars(ds)
         ds = self.drop_aux_lonlat(ds)
@@ -2209,30 +2357,61 @@ class CESM():
 
     def load_data(self):
         xr_dict = {'coords':'minimal','data_vars':'minimal','compat':'override','combine_attrs':'override'}
+
+        # Use THREDDS OPeNDAP only when explicitly requested (data_path=None).
+        # An invalid/unreachable local data_path is an error, not a silent trigger
+        # to stream the full multi-century, all-member CESM2-LE archive.
+        if self.source_id == 'CESM2-LE' and self.data_path is None:
+            use_opendap = True
+        elif self.source_id == 'CESM2-LE' and not self._data_path_valid():
+            raise FileNotFoundError(
+                f"No local files found for variable '{self.variable}' under data_path="
+                f"'{self.data_path}'. Pass data_path=None with opendap_experiment/"
+                f"opendap_time_range set if you intend to stream from THREDDS instead."
+            )
+        else:
+            use_opendap = False
+
         if self.variable in ['sifb','aice','sisnthick','sithick','siflswutop','siflswdtop','siflswdbot','uvel_d','vvel_d',
                           'TREFHT','sitemptop', "sidmassgrowthbot", "sidmassgrowthwat", "sidmasssi", "sidmassmelttop", "sidmassmeltbot", "sidmasslat",
-                           "sidmassevapsubl","sidmassdyn","sndmassmelt","sndmasssnf"]:
-            ds = xr.open_mfdataset(self.data_path+'*{}*.nc'.format(self.variable)
-                               ,chunks={'time':self.time_chunks}
-                            , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
+                           "sidmassevapsubl","sidmassdyn","sndmassmelt","sndmasssnf","sndmassubl",'sifllwdtop','sidmassth']:
+            if use_opendap:
+                ds = self._open_via_opendap()
+            else:
+                ds = xr.open_mfdataset(self.data_path+'*{}*.nc'.format(self.variable)
+                                   ,chunks={'time':self.time_chunks}
+                                , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
             #ds = ds.chunk({'time': self.time_chunks})
         elif self.variable in ['hi','hs']:
-            ds = xr.open_mfdataset(self.data_path+'*.nc'
-                               ,chunks={'time':self.time_chunks}
-                            , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
+            if use_opendap:
+                ds = self._open_via_opendap()
+            else:
+                ds = xr.open_mfdataset(self.data_path+'*.nc'
+                                   ,chunks={'time':self.time_chunks}
+                                , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
             #ds = ds.chunk({'time': self.time_chunks})
             ds = self.calc_sit(ds)
             ds = self.calc_snt(ds)
         elif self.variable == 'sifb_d':
-            ds = self._open_vars(['sithick', 'sisnthick', 'aice'])
-            if 'hi' in ds.data_vars: #not needed unless sithick and sisnthick are missing, then use hi/hs and convert 
+            if use_opendap:
+                ds = xr.merge([
+                    self._open_via_opendap('sithick'),
+                    self._open_via_opendap('sisnthick'),
+                    self._open_via_opendap('aice'),
+                ])
+            else:
+                ds = self._open_vars(['sithick', 'sisnthick', 'aice'])
+            if 'hi' in ds.data_vars: #not needed unless sithick and sisnthick are missing, then use hi/hs and convert
                 ds = self.calc_sit(ds)
                 ds = self.calc_snt(ds)
             ds = self.calc_freeboard(ds)
         elif self.variable in ['apond_ai','apeff_ai']:
-            ds = xr.open_mfdataset(self.data_path+'*{}*.nc'.format(self.variable)
-                               ,chunks={'time':self.time_chunks}
-                            , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
+            if use_opendap:
+                ds = self._open_via_opendap()
+            else:
+                ds = xr.open_mfdataset(self.data_path+'*{}*.nc'.format(self.variable)
+                                   ,chunks={'time':self.time_chunks}
+                                , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict)
             #ds = ds.chunk({'time': self.time_chunks})
             ds = self.calc_simpconc(ds)
         else:
@@ -2240,10 +2419,14 @@ class CESM():
             return
         if self.sic_mask!=None:
             if 'sic' not in ds.data_vars:
-                sic = xr.open_mfdataset(self.data_path+'*{}*.nc'.format('aice')
-                               ,chunks={'time':1}
-                            , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict).sic
-                sic = sic.chunk({'time': self.time_chunks})
+                if use_opendap:
+                    sic = self._open_via_opendap('aice').sic
+                    sic = sic.chunk({'time': self.time_chunks})
+                else:
+                    sic = xr.open_mfdataset(self.data_path+'*{}*.nc'.format('aice')
+                                   ,chunks={'time':1}
+                                , decode_cf=True, use_cftime=True,preprocess=self.preprocessing,**xr_dict).sic
+                    sic = sic.chunk({'time': self.time_chunks})
             else:
                 sic = ds.sic
             ds = ds.where(sic>self.sic_mask)

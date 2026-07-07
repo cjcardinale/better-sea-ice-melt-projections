@@ -2,12 +2,7 @@
 import requests
 import numpy as np
 import regionmask
-import numpy as np
-import regionmask
 import xarray as xr
-import geopandas as gp
-from importlib.resources import files
-import intake
 import geopandas as gp
 from importlib.resources import files
 import intake
@@ -16,6 +11,7 @@ import warnings
 from scipy import signal
 import pandas as pd
 import xesmf as xe
+import cf_xarray as cfxr
 import re
 import os
 from datetime import datetime
@@ -287,16 +283,104 @@ def spatial_average2(ds, weight):
     return ((ds*weight).sum(['x', 'y'], min_count=1)
             /weight.where(ds.notnull()).sum(['x','y']))
 
-def regrid(ds, new_grid=None, method='conservative_normed'):
-    """Regrid a dataset to a new grid using xESMF."""
+def add_corners(ds):
+    """Add corner coordinates (lon_b, lat_b) to a curvilinear grid dataset for conservative regridding."""
+    ds2 = ds.copy()
+    ds3 = ds.copy()
+    if ds.lon.min() >= 0:
+        ds2['lon'] = ds.lon - 180
+        ds3['lon'] = ds.lon - 180
+        lon_correction = 180
+    else:
+        lon_correction = 0
+    ds2['lon'] = ds2.lon.where(ds2.lon > 0)
+    ds3['lon'] = ds3.lon.where(ds3.lon < 0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ds2 = ds2.cf.add_bounds(['lon', 'lat'])
+        ds3 = ds3.cf.add_bounds(['lon', 'lat'])
+    ds3['lon_bounds'] = ds2.lon_bounds.fillna(0) + ds3.lon_bounds.fillna(0) + lon_correction
+    ds3['lon'] = ds.lon
+    lat_corners = cfxr.bounds_to_vertices(ds3.lat_bounds.chunk(dict(bounds=-1, y=-1, x=-1)), "bounds", order=None)
+    lon_corners = cfxr.bounds_to_vertices(ds3.lon_bounds.chunk(dict(bounds=-1, y=-1, x=-1)), "bounds", order=None)
+    ds3 = ds3.assign_coords(lon_b=lon_corners, lat_b=lat_corners)
+    ds3 = ds3.rename({'y_vertices': 'y_b', 'x_vertices': 'x_b'}).drop_vars(['lat_bounds', 'lon_bounds'])
+    return ds3
+
+def regrid(ds, new_grid=None, method='conservative_normed', sid=None):
+    """Regrid a dataset to a new grid using xESMF.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        Input dataset with lon/lat coordinates.
+    new_grid : xr.Dataset, optional
+        Target grid.
+    method : str
+        Regridding method. Ignored for unstructured-grid models, which always
+        use 'nearest_s2d'.
+    sid : str, optional
+        Source model ID. Used to detect unstructured grids (ICON-ESM-LR,
+        AWI-CM-1-1-MR, AWI-ESM-1-1-LR).
+    """
+    unstr_sids = ['ICON-ESM-LR', 'AWI-CM-1-1-MR', 'AWI-ESM-1-1-LR']
+
+    # Fix dateline wrap for structured grids
+    if sid not in unstr_sids:
+        if ds.lon.isel(x=0).mean() == 360 and ds.lon.isel(x=1).mean() == 1.:
+            ds = ds.roll(x=-1, roll_coords=True)
+
     ds_out = new_grid
-    locstream_in = False
-    skipna = True
-    extrap_method = None
-    regridder = xe.Regridder(ds, ds_out, method,
-                             ignore_degenerate=True, extrap_method=extrap_method, periodic=True, locstream_in=locstream_in)
+
+    if method == 'bilinear' and sid not in unstr_sids:
+        # Mask edge treatment prevents extrapolation artifacts at the ice edge
+        if "mask" in ds:
+            ds["mask"] = ds["mask"].where(ds["mask"] > 0)
+            ds["mask"].loc[dict(y=ds["mask"].y[-1])] = ds["mask"].loc[dict(y=ds["mask"].y[-1])].fillna(0)
+        locstream_in = False
+        skipna = True
+        extrap_method = "nearest_s2d"
+
+    elif method in ['conservative_normed', 'conservative'] and sid not in unstr_sids:
+        # Detect and fix the dateline seam before computing corners
+        if ("lon_b" in ds.coords) and ((np.abs(ds.lon_b - 180) < 0.5).sum() > ds.y.size):
+            lon_diff = np.abs(ds.lon.diff('x'))
+            seam_x = int(lon_diff.mean('y').argmax('x').values)
+            ds = ds.roll(x=-(seam_x + 1), roll_coords=True)
+            ds = add_corners(ds.drop_vars(['lon_b', 'lat_b'], errors="ignore"))
+        locstream_in = False
+        skipna = True
+        extrap_method = None
+
+    elif sid in unstr_sids:
+        method = 'nearest_s2d'
+        locstream_in = True
+        skipna = True
+        extrap_method = None
+
+    else:
+        locstream_in = False
+        skipna = True
+        extrap_method = None
+
+    # Fix mask shape mismatch before passing to regridder
+    if "mask" in ds:
+        if ds["mask"].shape != ds.lon.shape:
+            ds["mask"] = ds["mask"].transpose("x", "y")
+
+    regridder = xe.Regridder(
+        ds, ds_out, method,
+        ignore_degenerate=True,
+        extrap_method=extrap_method,
+        periodic=True,
+        locstream_in=locstream_in
+    )
+
     ds_new = regridder(ds, skipna=skipna)
-    return ds_new.where(ds_new.mask).chunk({'y': ds_new.y.size, 'x': ds_new.x.size})
+
+    if "mask" in ds_new:
+        return ds_new.where(ds_new["mask"]).chunk({'y': ds_new.y.size, 'x': ds_new.x.size})
+    return ds_new.chunk({'y': ds_new.y.size, 'x': ds_new.x.size})
 
 def composite_coverage_fraction(ds, var, months, start, end, window_days=8, time_is_midpoint=True):
     """Compute fraction of days with valid data for fixed-window composite datasets.
@@ -616,7 +700,50 @@ def bootstrap_point_slope(
     n_iter=5000,
     seed=None,
 ):
-    """Bootstrap regression slopes by sampling sample_points rows within each model."""
+    """Bootstrap regression slopes by subsampling rows within each CMIP6 model.
+
+    On each of n_iter iterations, sample_points rows are drawn **without replacement**
+    from each model's pool of (member_id, year) data points, and a simple linear
+    regression of y_col on x_col is fit to that subsample. This is a subsampling
+    bootstrap rather than a classic resample-with-replacement bootstrap: the fixed
+    subsample size keeps every model on equal footing regardless of how many
+    member-year combinations it contributes, so the resulting slope distributions
+    are comparable across models.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Long-format DataFrame containing at least model_col, member_col, year_col,
+        x_col, and y_col columns. One row per (model, member, year).
+    x_col : str
+        Column to use as the predictor variable. Default "simparea_sum".
+    y_col : str
+        Column to use as the response variable. Default "melt".
+    year_col : str
+        Column identifying the year of each observation. Used to deduplicate rows.
+    member_col : str
+        Column identifying the ensemble member. Used to deduplicate rows.
+    model_col : str
+        Column identifying the model. Slopes are estimated separately per model.
+    models : list of str, optional
+        Subset of models to include. If None, all unique values in model_col are used
+        (sorted alphabetically).
+    sample_points : int
+        Number of rows to draw per model per bootstrap iteration. Models with fewer
+        than sample_points rows are skipped (slope left as NaN for that iteration).
+        Default 7.
+    n_iter : int
+        Number of bootstrap iterations. Default 5000.
+    seed : int or None
+        Seed for the random number generator. Pass an integer for reproducibility.
+
+    Returns
+    -------
+    xr.DataArray
+        Shape (n_iter, len(models)), dims ("bootstrap", "model"). Each value is the
+        OLS slope from one subsample of one model. NaN where a model had too few
+        points or where the sampled x values were not finite.
+    """
     rng = np.random.default_rng(seed)
     need = [model_col, member_col, year_col, x_col, y_col]
     df0 = df[need].dropna().copy()
@@ -651,7 +778,50 @@ def bootstrap_obs_slope(df,
     replace=True,
     seed=None,
 ):
-    """Bootstrap regression slopes from a single observational dataset."""
+    """Bootstrap regression slopes from a single observational dataset.
+
+    Implements a classic resample-with-replacement bootstrap (replace=True by default)
+    over all available (x_col, y_col) pairs in df. On each of n_iter iterations, a
+    random sample of sample_points rows is drawn and a simple linear regression is fit;
+    the resulting slope distribution quantifies sampling uncertainty in the observed
+    relationship. Unlike bootstrap_point_slope (which subsamples without replacement to
+    equalize across models), this function samples with replacement so the full
+    variability of the observational record informs each bootstrap draw.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        DataFrame containing at least x_col and y_col. Rows with NaN in either column
+        are dropped before bootstrapping.
+    x_col : str
+        Column to use as the predictor variable. Default "simparea_sum".
+    y_col : str
+        Column to use as the response variable. Default "melt".
+    sample_points : int or None
+        Number of rows to draw per iteration. If None (default), uses all available
+        rows so each draw is a same-size resample of the full dataset.
+    n_iter : int
+        Number of bootstrap iterations. Default 5000.
+    replace : bool
+        Whether to sample with replacement. True (default) gives the classic bootstrap;
+        False gives a permutation-style subsampling bootstrap. If False, sample_points
+        must not exceed the number of available rows.
+    seed : int or None
+        Seed for the random number generator. Pass an integer for reproducibility.
+
+    Returns
+    -------
+    xr.DataArray
+        Shape (n_iter,), dim "bootstrap". Each value is the OLS slope from one
+        bootstrap draw. Iterations where all sampled x values are identical (slope
+        undefined) are left as NaN.
+
+    Raises
+    ------
+    ValueError
+        If fewer than 2 non-NaN rows are available, or if replace=False and
+        sample_points exceeds the number of available rows.
+    """
     rng = np.random.default_rng(seed)
     df0 = df[[x_col, y_col]].dropna().reset_index(drop=True)
     n_avail = len(df0)
@@ -882,6 +1052,103 @@ def darken(color, factor=0.8):
     rgb = np.array(mcolors.to_rgb(color))
     return tuple(rgb * factor)
 
+def _plot_scatter_kde(ax, df, x_col, y_col, models, palette,
+                      obs_df=None, scatter_s=20, scatter_alpha=0.7,
+                      kde_levels=5, kde_lw=1):
+    """Scatter + KDE layer shared by raw correlation panels."""
+    sns.scatterplot(data=df.dropna(), x=x_col, y=y_col,
+                    hue='model', hue_order=models, palette=palette,
+                    s=scatter_s, alpha=scatter_alpha, ax=ax)
+    if obs_df is not None:
+        sns.scatterplot(data=obs_df.dropna(), x=x_col, y=y_col,
+                        color='k', s=100, alpha=1, ax=ax, label='Observations')
+    sns.kdeplot(data=df.dropna(), x=x_col, y=y_col,
+                hue='model', hue_order=models, palette=palette,
+                linewidths=kde_lw, levels=kde_levels, ax=ax)
+    if obs_df is not None:
+        sns.kdeplot(data=obs_df.dropna(), x=x_col, y=y_col,
+                    color='k', linewidths=kde_lw, levels=kde_levels, ax=ax)
+
+def plot_raw_panel(ax, df, x_col, y_col, models, palette,
+                   xlabel, ylabel, title=None, obs_df=None,
+                   scatter_s=20, scatter_alpha=0.7, kde_levels=5, kde_lw=1):
+    """Raw scatter + KDE panel with no regression."""
+    _plot_scatter_kde(ax, df, x_col, y_col, models, palette,
+                      obs_df=obs_df, scatter_s=scatter_s, scatter_alpha=scatter_alpha,
+                      kde_levels=kde_levels, kde_lw=kde_lw)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    if title is not None:
+        ax.set_title(title)
+    ax.grid()
+
+def plot_anomaly_panel(
+    ax, df, x_col, y_col, models, palette,
+    boot_slope, xlim, ylim, xlabel, ylabel,
+    title=None,
+    obs_df=None, obs_boot_slope=None,
+    scatter_models=True,
+    truncate=True,
+    model_line_lw=None,
+    obs_line_lw=3,
+    obs_boot_alpha=0.30,
+    scatter_s=20, scatter_alpha=0.7,
+    bootstrap_q=(0.16, 0.84), bootstrap_alpha=0.10,
+    stats_fs=11, text_va='top',
+):
+    """Anomaly correlation panel: scatter + regression lines + bootstrap fill + stats text box."""
+    if scatter_models:
+        sns.scatterplot(data=df.dropna(), x=x_col, y=y_col,
+                        hue='model', hue_order=models, palette=palette,
+                        s=scatter_s, alpha=scatter_alpha, ax=ax)
+    if obs_df is not None:
+        sns.scatterplot(data=obs_df.dropna(), x=x_col, y=y_col,
+                        color='k', s=100, alpha=1, ax=ax, label='Observations')
+
+    model_lw_kws = {'lw': model_line_lw} if model_line_lw is not None else {}
+    correlations = []
+    for i, m in enumerate(models):
+        md = df[df['model'] == m].dropna()
+        if len(md) < 2:
+            continue
+        res = stats.linregress(md[x_col], md[y_col])
+        slope, r2 = res.slope, res.rvalue ** 2
+        correlations.append(f'{m}: slope={slope:.3f}, r²={r2:.3f}')
+        sns.regplot(data=md, x=x_col, y=y_col, ax=ax, scatter=False,
+                    color=palette[i], ci=None, truncate=truncate,
+                    line_kws=model_lw_kws,
+                    label=f'{m} (slope={slope:.3f}, r²={r2:.3f})')
+        fill_between_bootstrap(ax, boot_slope=boot_slope, model_name=m,
+                               xlim=xlim, color=palette[i],
+                               q=bootstrap_q, alpha=bootstrap_alpha, lw=2)
+
+    if obs_df is not None:
+        od = obs_df.dropna()
+        if len(od) > 1:
+            res_obs = stats.linregress(od[x_col], od[y_col])
+            slope_obs, r2_obs = res_obs.slope, res_obs.rvalue ** 2
+            correlations.append(f'Obs: slope={slope_obs:.3f}, r²={r2_obs:.3f}')
+            sns.regplot(data=od, x=x_col, y=y_col, ax=ax, scatter=False,
+                        color='k', ci=None, truncate=truncate,
+                        line_kws={'lw': obs_line_lw},
+                        label=f'Obs (slope={slope_obs:.3f}, r²={r2_obs:.3f})')
+            if obs_boot_slope is not None:
+                fill_between_bootstrap(ax, boot_slope=obs_boot_slope, model_name=None,
+                                       xlim=xlim, color='k',
+                                       q=bootstrap_q, alpha=obs_boot_alpha, lw=2)
+
+    text_y = 0.02 if text_va == 'bottom' else 0.98
+    ax.text(0.02, text_y, '\n'.join(correlations), transform=ax.transAxes,
+            verticalalignment=text_va, fontsize=stats_fs,
+            bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+    ax.set_xlim(*xlim)
+    ax.set_ylim(*ylim)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    if title is not None:
+        ax.set_title(title)
+    ax.grid()
+
 def get_pond_scheme(member_id, topographic_models=('ACCESS-CM2', 'HadGEM3-GC31', 'UKESM1-0-LL')):
     """Return 'topographic' or 'level ice' for a given member_id."""
     for model in topographic_models:
@@ -1099,219 +1366,10 @@ def plot_bias_histogram(var_neg, var_pos, simpconc_diff, month, models, bins, xl
     plt_local.tight_layout()
     return fig, axes
 
-def get_pond_scheme(member_id, topographic_models=('ACCESS-CM2', 'HadGEM3-GC31', 'UKESM1-0-LL')):
-    """Return 'topographic' or 'level ice' for a given member_id."""
-    for model in topographic_models:
-        if member_id.startswith(model):
-            return 'topographic'
-    return 'level ice'
 
-def plot_model_annual_cycle(
-    model, model_full, std, std_num,
-    ylabel, ylim,
-    obs=None, obs_unc=None,
-    model_nm=None,
-):
-    """Plot per-model annual cycle panels with a wide Multi-model mean panel at the bottom.
-
-    Parameters
-    ----------
-    model : xr.DataArray
-        Ensemble-mean annual cycle, dims (member_id, month). Must include 'Multi-model mean'.
-    model_full : xr.DataArray
-        All-member annual cycle, dims (member_id, month).
-    std : xr.DataArray
-        Per-model ensemble std, dims (member_id, month).
-    std_num : float
-        Number of standard deviations to shade.
-    ylabel : str
-        Y-axis label applied to both row label text objects.
-    ylim : tuple
-        (ymin, ymax) for all panels.
-    obs : xr.DataArray, optional
-        Observed annual cycle (month coordinate). Plotted as black line when provided.
-    obs_unc : xr.DataArray, optional
-        Observational uncertainty (month coordinate). Shaded around obs when provided.
-    model_nm : xr.DataArray, optional
-        Unmasked model ensemble mean, same shape as model. Plotted as dashed lines.
-    """
-    topo = ['ACCESS-CM2', 'HadGEM3-GC31-LL', 'UKESM1-0-LL']
-    level = ['CESM2-LE', 'NorESM2-LM', 'NorESM2-MM']
-    has_obs = obs is not None
-    member_ids = model.member_id.values
-    n_members = len(member_ids)
-
-    ncols = 3
-    n_small = max(n_members - 1, 0)
-    nrows_small = int(np.ceil(n_small / ncols))
-    height_ratios = [1] * max(nrows_small, 1) + [1.933]
-
-    from matplotlib import pyplot as plt_local
-    fig = plt_local.figure(figsize=(5.5 * ncols, 4.15 * (nrows_small + 1)))
-    gs = plt_local.GridSpec(nrows_small + 1, ncols, figure=fig, height_ratios=height_ratios)
-
-    axes = []
-    for k in range(n_small):
-        axes.append(fig.add_subplot(gs[k // ncols, k % ncols]))
-    axes.append(fig.add_subplot(gs[-1, 0:2]))
-
-    for i, member in enumerate(member_ids):
-        ax = axes[i]
-
-        if has_obs:
-            ax.plot(obs['month'], obs, color='k', label='Obs masked',
-                    marker='o', ms=5, linewidth=1.5)
-            ax.fill_between(obs['month'], obs - obs_unc, obs + obs_unc,
-                            facecolor='k', alpha=0.3, edgecolor='k', linewidth=0)
-            ax.plot(model['month'], model.sel(member_id=member),
-                    label='Model masked', linewidth=1.5, marker='o', ms=5, color='red')
-            ax.plot(model_nm['month'], model_nm.sel(member_id=member),
-                    label='Model unmasked', linewidth=1.5, ms=5, color='red', ls='--')
-        else:
-            ax.plot(model['month'], model.sel(member_id=member),
-                    label='Model', linewidth=1.5, marker='o', ms=5, color='red')
-
-        if member in std.member_id:
-            ax.fill_between(
-                model['month'],
-                (model.sel(member_id=member) - std_num * std.sel(member_id=member)).where(lambda x: x > 0, 0),
-                model.sel(member_id=member) + std_num * std.sel(member_id=member),
-                facecolor='tab:red', alpha=0.3, edgecolor='tab:red', linewidth=0)
-        else:
-            for m in sel_model(model_full, member).member_id:
-                ax.plot(model['month'], model_full.sel(member_id=m),
-                        linewidth=1, color='red', alpha=0.5)
-
-        if member == 'Multi-model mean':
-            if has_obs:
-                ax.plot(obs['month'], obs, color='k', label='Observations',
-                        marker='o', ms=8, linewidth=2.25)
-            ax.plot(model['month'], model.sel(member_id='Multi-model mean'),
-                    label='Multi-model mean', linewidth=2.25, marker='o', ms=8, color='red')
-            ax.plot(model['month'], model.sel(member_id=topo).mean('member_id'),
-                    linewidth=1.5, marker='o', alpha=1, c='blue', ls='-', zorder=10,
-                    label='Topographic')
-            ax.plot(model['month'], model.sel(member_id=level).mean('member_id'),
-                    linewidth=1.5, marker='o', alpha=1, c='green', ls='-', zorder=10,
-                    label='Level ice')
-            if has_obs:
-                ax.plot(model_nm['month'], model_nm.sel(member_id=topo).mean('member_id'),
-                        linewidth=1.5, alpha=1, c='blue', ls='--', zorder=10)
-                ax.plot(model_nm['month'], model_nm.sel(member_id=level).mean('member_id'),
-                        linewidth=1.5, alpha=1, c='green', ls='--', zorder=10)
-                exclude = {'Obs masked', 'Model masked', 'Model unmasked'}
-            else:
-                exclude = {'Model'}
-            handles, labels = plt_local.gca().get_legend_handles_labels()
-            fh = [h for h, l in zip(handles, labels) if l not in exclude]
-            fl = [l for l in labels if l not in exclude]
-            if fh:
-                ax.legend(fh, fl, loc='upper right', fontsize=14, title_fontsize=14, frameon=True)
-
-        ax.set_title(f'{member}', fontsize=15)
-        ax.set_xticks(np.arange(1, 13, 1))
-        ax.set_xticklabels(['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-                            'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'])
-        ax.tick_params(labelbottom=True, labelsize=14)
-        ax.grid(True)
-        ax.set_ylim(ylim)
-        if not is_leftmost(ax):
-            ax.tick_params(labelleft=False)
-            ax.set_ylabel("")
-            ax.tick_params(axis='y', which='both', left=False)
-
-    for j in range(i + 1, len(axes)):
-        fig.delaxes(axes[j])
-
-    fig.text(0.035, 0.25, ylabel, va='center', rotation='vertical', size=16)
-    fig.text(0.035, 0.75, ylabel, va='center', rotation='vertical', size=16)
-    fig.text(0.94, 0.6, 'Level ice', va='center', rotation=-90, fontsize=14)
-    fig.text(0.94, 0.87, 'Topographic', va='center', rotation=-90, fontsize=14)
-
-    plt_local.tight_layout(rect=[0.04, 0, 0.95, 1])
-    return fig, axes
-
-
-def plot_bias_histogram(var_neg, var_pos, simpconc_diff, month, models, bins, xlim, xlabel):
-    """Plot histograms of a sea ice variable in model-low vs model-high bias regions.
-
-    Parameters
-    ----------
-    var_neg : xr.DataArray
-        Variable masked to cells where simpconc_diff < -threshold, dims (member_id, y, x).
-    var_pos : xr.DataArray
-        Variable masked to cells where simpconc_diff > +threshold, same dims.
-    simpconc_diff : xr.DataArray
-        Melt pond concentration difference (model - obs), dims (member_id, month, y, x).
-    month : int
-        Month index used to select simpconc_diff for percentage calculation.
-    models : list of str
-        member_id labels to plot, in panel order.
-    bins : array-like
-        Histogram bin edges (e.g. np.linspace(0, 100, 21)).
-    xlim : tuple
-        (xmin, xmax) for all panels.
-    xlabel : str
-        X-axis label (e.g. 'Sea Ice Concentration (%)').
-    """
-    from matplotlib import pyplot as plt_local
-
-    # --- consistent y limit ---
-    all_freq = []
-    for m in models:
-        for da in [var_neg.sel(member_id=m), var_pos.sel(member_id=m)]:
-            clean = da.values.ravel()
-            clean = clean[~np.isnan(clean)]
-            if len(clean) > 0:
-                counts, _ = np.histogram(clean, bins=bins)
-                all_freq.extend(counts)
-    y_max = np.max(all_freq) * 1.1 if all_freq else 1000
-
-    fig, axes = plt_local.subplots(3, 3, figsize=(16, 10))
-    axes = axes.flatten()
-
-    for i, m in enumerate(models):
-        ax = axes[i]
-        neg = var_neg.sel(member_id=m).values.ravel()
-        pos = var_pos.sel(member_id=m).values.ravel()
-        neg = neg[~np.isnan(neg)]
-        pos = pos[~np.isnan(pos)]
-
-        if len(neg) > 0:
-            ax.hist(neg, bins=bins, alpha=0.7, color='lightblue',
-                    edgecolor='darkblue', linewidth=0.5, label='Model < Obs')
-            ax.axvline(np.median(neg), color='darkblue', linestyle='--', linewidth=2)
-
-        if len(pos) > 0:
-            ax.hist(pos, bins=bins, alpha=0.7, color='lightcoral',
-                    edgecolor='darkred', linewidth=0.5, label='Model > Obs')
-            ax.axvline(np.median(pos), color='darkred', linestyle='--', linewidth=2)
-
-        total = (~np.isnan(simpconc_diff.sel(member_id=m, month=month).values)).sum()
-        pct_neg = (~np.isnan(var_neg.sel(member_id=m).values)).sum() / total * 100 if total > 0 else 0
-        pct_pos = (~np.isnan(var_pos.sel(member_id=m).values)).sum() / total * 100 if total > 0 else 0
-
-        stats_lines = []
-        if len(neg) > 0:
-            stats_lines.append(f'Model < Obs:\nMedian: {np.median(neg):.1f}%\n{pct_neg:.1f}% of cells')
-        if len(pos) > 0:
-            stats_lines.append(f'Model > Obs:\nMedian: {np.median(pos):.1f}%\n{pct_pos:.1f}% of cells')
-        if stats_lines:
-            ax.text(0.05, 0.95, '\n\n'.join(stats_lines), transform=ax.transAxes,
-                    verticalalignment='top',
-                    bbox=dict(boxstyle='round', facecolor='white', alpha=0.8), fontsize=8)
-
-        ax.set_title(m)
-        ax.set_xlabel(xlabel)
-        ax.set_ylabel('Frequency')
-        ax.grid(True, alpha=0.3)
-        ax.legend(fontsize=8)
-        ax.set_xlim(xlim[0], xlim[1])
-        ax.set_ylim(0, y_max)
-
-    fig.delaxes(axes[-1])
-    fig.delaxes(axes[-2])
-    fig.text(.99, 0.5, 'Level ice', va='center', rotation=-90)
-    fig.text(.99, 0.825, 'Topographic', va='center', rotation=-90)
-    plt_local.tight_layout()
-    return fig, axes
+def scale_coords_to_meters(ds):
+    """Scale x/y projection coordinates from km to m if needed."""
+    if getattr(ds.x, 'units', 'km') == 'km':
+        ds['x'] = ds['x'] * 1000
+        ds['y'] = ds['y'] * 1000
+    return ds
