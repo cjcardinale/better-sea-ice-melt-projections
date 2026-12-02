@@ -141,6 +141,8 @@ Each dataset has its own sub-section — run only the sub-section(s) you need.
 
 Generates the main paper figures comparing CMIP6 models with MPD2 satellite observations. Reads the published, regridded datasets directly from S3 (anonymous access) rather than local files — see [`save_upload_datasets.py`](#save_upload_datasetspy) below.
 
+An options cell after the imports sets the MPD2 coverage threshold (`DAILY_FRACTION_THRESHOLD`, default 0.2: a grid cell is kept in a month if MPD2 has data on more than 20% of days), whether to include the optional CPOM and SWJTU MODIS products in the 2017–2022 comparison (`INCLUDE_CPOM`, `INCLUDE_SWJTU`; MPD2 is always used), which grid cells that comparison uses (`MASK_CHOICE`: the main MPD2 mask for every dataset, or each dataset's own coverage), and whether to save the paper figures (`SAVE_FIGS`).
+
 - Spatial maps of melt pond observations and multi-model mean (Figure 1).
 - Plausibility index (Figure 2).
 - Mean annual cycles of melt pond area, sea ice volume, and snow volume (Figures 3, S13, S14), including the MPD2 melt pond area uncertainty.
@@ -188,7 +190,7 @@ Six models with explicit melt pond schemes are analyzed:
 | ACCESS-CM2 | CSIRO / ARCCSS | Topographic |
 | HadGEM3-GC31-LL | Met Office Hadley Centre | Topographic |
 | UKESM1-0-LL | Met Office / MOHC | Topographic |
-| CESM2 (Large Ensemble; SSP3-7.0) | NCAR | Level ice |
+| CESM2 (Large Ensemble; SSP3-7.0, 50 CMIP6-forcing members) | NCAR | Level ice |
 | NorESM2-LM | NCC | Level ice |
 | NorESM2-MM | NCC | Level ice |
 
