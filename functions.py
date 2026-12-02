@@ -382,6 +382,17 @@ def regrid(ds, new_grid=None, method='conservative_normed', sid=None):
         return ds_new.where(ds_new["mask"]).chunk({'y': ds_new.y.size, 'x': ds_new.x.size})
     return ds_new.chunk({'y': ds_new.y.size, 'x': ds_new.x.size})
 
+def daily_coverage_fraction(da):
+    """Compute fraction of days per calendar month with valid data at each grid cell.
+
+    For daily datasets (e.g., MPD2, CPOM MODIS). The denominator is the number of
+    days per calendar month in the record: a spatial sum over an all-NaN day is 0
+    (not NaN), so every day is counted. Use composite_coverage_fraction for
+    multi-day composites such as SWJTU MODIS.
+    """
+    n_days = da.sum(['x', 'y']).groupby('time.month').count()
+    return da.groupby('time.month').count() / n_days
+
 def composite_coverage_fraction(ds, var, months, start, end, window_days=8, time_is_midpoint=True):
     """Compute fraction of days with valid data for fixed-window composite datasets.
 
@@ -699,16 +710,22 @@ def bootstrap_point_slope(
     sample_points=7,
     n_iter=5000,
     seed=None,
+    replace=True,
 ):
-    """Bootstrap regression slopes by subsampling rows within each CMIP6 model.
+    """Bootstrap regression slopes by resampling rows within each CMIP6 model.
 
-    On each of n_iter iterations, sample_points rows are drawn **without replacement**
-    from each model's pool of (member_id, year) data points, and a simple linear
-    regression of y_col on x_col is fit to that subsample. This is a subsampling
-    bootstrap rather than a classic resample-with-replacement bootstrap: the fixed
-    subsample size keeps every model on equal footing regardless of how many
-    member-year combinations it contributes, so the resulting slope distributions
-    are comparable across models.
+    On each of n_iter iterations, sample_points rows are drawn from each model's
+    pool of (member_id, year) data points, and a simple linear regression of y_col
+    on x_col is fit to that sample. By default rows are drawn **with replacement**
+    (a standard bootstrap, consistent with bootstrap_obs_slope). The fixed sample
+    size (set to match the length of the observational record) keeps every model on
+    equal footing regardless of how many member-year combinations it contributes,
+    so the resulting slope distributions are comparable across models and with
+    the observations.
+
+    Sampling with replacement also gives a slope spread for models with only one
+    ensemble member: without replacement, a pool of exactly sample_points rows is
+    drawn in full on every iteration, so the slope never varies.
 
     Parameters
     ----------
@@ -736,13 +753,17 @@ def bootstrap_point_slope(
         Number of bootstrap iterations. Default 5000.
     seed : int or None
         Seed for the random number generator. Pass an integer for reproducibility.
+    replace : bool
+        Sample with replacement (default True, standard bootstrap). False gives the
+        earlier subsampling (without replacement) behavior.
 
     Returns
     -------
     xr.DataArray
         Shape (n_iter, len(models)), dims ("bootstrap", "model"). Each value is the
-        OLS slope from one subsample of one model. NaN where a model had too few
-        points or where the sampled x values were not finite.
+        OLS slope from one sample of one model. NaN where a model had too few
+        points, where the sampled values were not finite, or where the sample had
+        fewer than 2 unique x values (slope undefined).
     """
     rng = np.random.default_rng(seed)
     need = [model_col, member_col, year_col, x_col, y_col]
@@ -751,15 +772,22 @@ def bootstrap_point_slope(
     if models is None:
         models = sorted(df0[model_col].unique().tolist())
     out = np.full((n_iter, len(models)), np.nan, dtype=float)
+    # filter each model's rows once, outside the bootstrap loop (same rows, same order,
+    # and the same random draws as filtering inside the loop, so results are unchanged)
+    model_dfs = {m: df0[df0[model_col] == m] for m in models}
     for b in range(n_iter):
         for j, m in enumerate(models):
-            mdf = df0[df0[model_col] == m]
+            mdf = model_dfs[m]
             if len(mdf) < sample_points:
                 continue
-            sub = mdf.sample(n=sample_points, replace=False, random_state=rng.integers(0, 2**32 - 1))
+            sub = mdf.sample(n=sample_points, replace=replace, random_state=rng.integers(0, 2**32 - 1))
             x = sub[x_col].to_numpy()
             y = sub[y_col].to_numpy()
             if np.isfinite(x).sum() < 2 or np.isfinite(y).sum() < 2:
+                continue
+            # with replacement, a sample can repeat one point; the slope is undefined
+            # (and linregress raises) if all x values are identical
+            if np.unique(x).size < 2:
                 continue
             res = stats.linregress(x, y)
             out[b, j] = res.slope
@@ -885,6 +913,110 @@ def add_sic_bins(df, bin_width=10, sic_min=0, sic_max=100):
     )
     return out, centers
 
+def build_obs_df(sic, mpf, month, label, mask=None):
+    """Build a long-form DataFrame of observed SIC vs. melt pond concentration.
+
+    Steps:
+      1. Select the target month from the SIC data and drop non-positive SIC
+         values (open-water / missing cells are excluded).
+      2. Select the same month from the melt pond fraction data, apply the
+         coverage mask for that month (if given), keep only positive pond
+         fractions, and multiply by 100 to convert from fraction (0--1) to percent.
+      3. Align the two arrays in time, flatten both to 1-D, drop any grid cells
+         where either value is NaN, and label every row with `label`.
+
+    Parameters
+    ----------
+    sic : xr.DataArray
+        Monthly sea ice concentration (%) with a 'time' dimension (e.g., ASI).
+    mpf : xr.DataArray
+        Monthly melt pond fraction per sea ice area (0--1), on the same grid.
+    month : int
+        Calendar month (5--9) to select.
+    label : str
+        Value for the 'model' column (the line label in the plots).
+    mask : xr.DataArray of bool, optional
+        Coverage mask with a 'month' dimension; cells where False are dropped.
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns: 'sic' (%), 'simpconc' (%), 'model' (== label).
+    """
+    sic_obs = select_month_positive(sic, month)
+    mpf_obs = mpf.where(mpf.time.dt.month == month, drop=True)
+    if mask is not None:
+        mpf_obs = mpf_obs.where(mask.sel(month=month, drop=True))
+    mpf_obs = mpf_obs.where(mpf_obs > 0) * 100  # fraction (0--1) -> percent
+    # match years and dimension order before flattening; x/y are excluded from
+    # alignment because both datasets are on the same grid
+    sic_obs, mpf_obs = xr.align(sic_obs, mpf_obs, join='inner', exclude=['x', 'y'])
+    mpf_obs = mpf_obs.transpose(*sic_obs.dims)
+    if sic_obs.shape != mpf_obs.shape:
+        raise ValueError(f"SIC {sic_obs.shape} and melt pond {mpf_obs.shape} arrays do not match")
+    return flatten_pair_to_df(sic_obs, mpf_obs, label)
+
+
+def build_model_df(sic, simpconc, model, month, mask=None):
+    """Build a long-form DataFrame of modelled SIC vs. melt pond concentration.
+
+    sic and simpconc hold all models concatenated along a 'member_id'
+    dimension. Because not every ensemble member necessarily has both SIC and
+    simpconc output, only the member IDs present in *both* arrays are kept
+    before flattening.
+
+    Parameters
+    ----------
+    sic, simpconc : xr.DataArray
+        Model sea ice concentration (%) and melt pond concentration (%).
+    model : str
+        Model identifier (e.g. 'ACCESS-CM2') used to subset member_id.
+    month : int
+        Calendar month (5--9) to select.
+    mask : xr.DataArray of bool, optional
+        Coverage mask with a 'month' dimension applied to simpconc.
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns: 'sic' (%), 'simpconc' (%), 'model' (== model).
+    """
+    sic_model = select_month_positive(sel_model(sic, model), month)
+    simpconc_model = select_month_positive(sel_model(simpconc, model), month)
+    if mask is not None:
+        simpconc_model = simpconc_model.where(mask.sel(month=month, drop=True))
+    # Restrict to members present in both SIC and simpconc to keep arrays aligned
+    shared = np.intersect1d(sic_model.member_id, simpconc_model.member_id)
+    return flatten_pair_to_df(sic_model.sel(member_id=shared),
+                              simpconc_model.sel(member_id=shared), model)
+
+
+def build_all_data(model_order, month, model_sic, model_simpconc, obs, model_mask=None):
+    """Concatenate model and observation DataFrames for the binned line plots.
+
+    Calls build_model_df for each model in model_order and build_obs_df for
+    each entry in obs, and returns a single DataFrame ready for
+    add_sic_bins -> compute_stats -> plot_group.
+
+    Parameters
+    ----------
+    obs : list of dict
+        One dict per observation line with keys 'sic', 'mpf', 'label', and
+        optionally 'mask' (see build_obs_df).
+    model_mask : xr.DataArray of bool, optional
+        Coverage mask applied to model simpconc (see build_model_df).
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns: 'sic' (%), 'simpconc' (%), 'model'.
+    """
+    return pd.concat(
+        [build_model_df(model_sic, model_simpconc, m, month, mask=model_mask) for m in model_order]
+        + [build_obs_df(o['sic'], o['mpf'], month, o['label'], mask=o.get('mask')) for o in obs],
+        ignore_index=True
+    )
+
 def percent_series(group_df, centers):
     """Convert bin counts to percentages of the total."""
     counts = group_df.set_index("sic_bin")["n"].reindex(centers, fill_value=0.0)
@@ -904,8 +1036,18 @@ def extract_errorbar_parts(sub):
     return x, y, yerr
 
 def plot_group(ax, stats_df, obs_stats, models, centers, colors, title,
-               top_y=0.98, step=0.055, fs=11):
-    """Plot errorbar lines for each model plus observations on a single axes."""
+               top_y=0.98, step=0.055, fs=11, y_max=60):
+    """Plot errorbar lines for each model plus observations on a single axes.
+
+    obs_stats is either a single stats DataFrame (drawn in black, labelled
+    "observations (sic=ASI)") or a list of dicts, one per observation line,
+    with keys 'stats' (DataFrame), 'label', 'color', and optional 'fmt'.
+    Bin-percentage text rows are stacked below the model rows in list order.
+
+    y_max sets the top of the 5 % minor ticks (default 60). Setting ticks also
+    extends the y-axis to at least y_max; raise it for datasets with larger
+    melt pond concentrations.
+    """
     trans = btf(ax.transData, ax.transAxes)
     for i, model in enumerate(models):
         sub = stats_df[stats_df["model"] == model].sort_values("sic_bin")
@@ -927,28 +1069,231 @@ def plot_group(ax, stats_df, obs_stats, models, centers, colors, title,
                     fontsize=fs, color=colors[model],
                     transform=trans, clip_on=False
                 )
-    if not obs_stats.empty:
-        x_obs, y_obs, yerr_obs = extract_errorbar_parts(obs_stats)
+    if isinstance(obs_stats, pd.DataFrame):
+        obs_lines = [dict(stats=obs_stats, label="observations (sic=ASI)", color="k")]
+    else:
+        obs_lines = obs_stats
+    for j, obs in enumerate(obs_lines):
+        if obs["stats"].empty:
+            continue
+        x_obs, y_obs, yerr_obs = extract_errorbar_parts(obs["stats"])
         ax.errorbar(
             x_obs, y_obs, yerr=yerr_obs,
-            fmt="-o", capsize=3, linewidth=2.0, markersize=5,
-            color="k", alpha=0.9, label="observations (sic=ASI)"
+            fmt=obs.get("fmt", "-o"), capsize=3, linewidth=2.0, markersize=5,
+            color=obs["color"], alpha=0.9, label=obs["label"]
         )
-        obs_pct = percent_series(obs_stats, centers)
-        obs_y = top_y - len(models) * step
+        obs_pct = percent_series(obs["stats"], centers)
+        obs_y = top_y - (len(models) + j) * step
         for x_c, p_obs in zip(centers, obs_pct.to_numpy()):
             if p_obs > 0:
                 ax.text(
                     float(x_c), obs_y, f"{p_obs:.0f}%",
                     ha="center", va="top",
-                    fontsize=fs, color="k",
+                    fontsize=fs, color=obs["color"],
                     transform=trans, clip_on=False
                 )
     ax.set_title(title, fontsize=15)
     ax.set_xlabel("Sea ice concentration [%]", fontsize=15)
     ax.set_xticks(np.arange(0, 110, 10))
-    ax.set_yticks(np.arange(0, 65, 5), minor=True)
+    ax.set_yticks(np.arange(0, y_max + 5, 5), minor=True)
     ax.grid(True)
+
+def plot_lineplot_2panel(stats_df, obs_lines, topo_models, level_models, centers, colors,
+                         step=0.04, fs=13, legend_ncol=4, y_max=60):
+    """Two-panel binned MPC vs. SIC line plot: topographic (left), level ice (right).
+
+    obs_lines is passed through to plot_group (a single stats DataFrame or a
+    list of observation-line dicts). Legend entries from both panels are merged
+    into one figure-level legend below the panels. y_max (top of the minor
+    ticks, default 60) is applied to both panels, which share the y-axis.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    from matplotlib import pyplot as plt_local
+    fig, (axL, axR) = plt_local.subplots(1, 2, figsize=(14, 6), sharex=True, sharey=True)
+
+    plot_group(axL, stats_df, obs_lines, topo_models, centers, colors,
+               title="Topographic", top_y=0.995, step=step, fs=fs, y_max=y_max)
+    plot_group(axR, stats_df, obs_lines, level_models, centers, colors,
+               title="Level ice", top_y=0.995, step=step, fs=fs, y_max=y_max)
+
+    axL.set_ylabel("Melt pond concentration [%]", fontsize=15)
+    axL.tick_params(labelsize=15)
+    axR.tick_params(labelsize=15)
+
+    handles, labels = axL.get_legend_handles_labels()
+    h2, l2 = axR.get_legend_handles_labels()
+    for h, l in zip(h2, l2):
+        if l not in labels:
+            handles.append(h)
+            labels.append(l)
+
+    fig.legend(handles, labels, loc="lower center", ncol=legend_ncol, frameon=True,
+               bbox_to_anchor=(0.5, -0.035), fontsize=14)
+    # rect=[left, bottom, right, top] reserves the bottom 6 % for the figure-level legend
+    fig.tight_layout(rect=[0, 0.06, 1, 1])
+    return fig
+
+
+def plot_binned_mpc_sic(month, model_sic, model_simpconc, obs_lines, topo_models, level_models,
+                        colors, model_mask=None, bin_width=10, sic_min=0, sic_max=100,
+                        step=0.04, legend_ncol=4, y_max=60):
+    """Build, bin, and plot MPC vs. SIC for the models and one or more observation lines.
+
+    Runs build_all_data -> add_sic_bins -> compute_stats -> plot_lineplot_2panel.
+
+    Parameters
+    ----------
+    month : int
+        Calendar month (5--9) to plot.
+    model_sic, model_simpconc : xr.DataArray
+        Model sea ice concentration (%) and melt pond concentration (%).
+    obs_lines : list of dict
+        One dict per observation line with keys 'sic', 'mpf', 'label', 'color',
+        and optionally 'mask' and 'fmt' (see build_obs_df and plot_group).
+    model_mask : xr.DataArray of bool, optional
+        Coverage mask applied to the model melt pond concentration.
+    y_max : float
+        Top of the 5 % minor y-ticks (default 60); the y-axis extends to at least this.
+
+    Returns
+    -------
+    fig : matplotlib.figure.Figure
+    stats_df : pd.DataFrame
+        Mean, IQR, and count of melt pond concentration per model/obs and SIC bin.
+    """
+    df = build_all_data(topo_models + level_models, month, model_sic, model_simpconc,
+                        obs=obs_lines, model_mask=model_mask)
+    df, centers = add_sic_bins(df, bin_width=bin_width, sic_min=sic_min, sic_max=sic_max)
+    stats_df = compute_stats(df)
+    obs_plot = [dict(stats=stats_df[stats_df["model"] == o['label']].sort_values("sic_bin"),
+                     label=o['label'], color=o['color'], fmt=o.get('fmt', '-o'))
+                for o in obs_lines]
+    fig = plot_lineplot_2panel(stats_df, obs_plot, topo_models, level_models, centers, colors,
+                               step=step, legend_ncol=legend_ncol, y_max=y_max)
+    return fig, stats_df
+
+
+def mae(model, obs, dims=('x', 'y')):
+    """Mean absolute error of model relative to obs, in the units of the data
+    (percentage points for melt pond concentration in %).
+
+    Uses all cells where both fields are valid, including obs = 0. No area
+    weighting is applied because the EASE2 grid is equal-area.
+    """
+    valid = model.notnull() & obs.notnull()
+    return np.abs(model - obs).where(valid).mean(dims)
+
+
+def mean_bias(model, obs, dims=('x', 'y')):
+    """Mean bias (model - obs) in the units of the data (percentage points for
+    melt pond concentration in %). Positive means the model has too much.
+
+    Uses all cells where both fields are valid. Over- and underestimates in
+    different cells cancel, unlike in MAE.
+    """
+    valid = model.notnull() & obs.notnull()
+    return (model - obs).where(valid).mean(dims)
+
+
+def plot_mpc_diff_maps(model_cli_em, obs_cli, month, member_order, hatch_threshold=None,
+                       obs_panel_label='Observations', diff_levels=np.arange(-30, 35, 5),
+                       obs_levels=np.arange(0, 50, 5), extent=(-180, 180, 64, 90),
+                       error_metric=None):
+    """Map melt pond concentration differences (model - obs) for each model.
+
+    One panel per entry in member_order (model ensemble means and the
+    multi-model mean), plus a final panel showing the observed climatology.
+
+    Parameters
+    ----------
+    model_cli_em : xr.DataArray
+        Model melt pond concentration climatology (%) with 'month' and
+        'member_id' dimensions, already masked to the observation coverage.
+    obs_cli : xr.DataArray
+        Observed melt pond concentration climatology (%) with a 'month'
+        dimension, already masked to the observation coverage.
+    month : int
+        Calendar month to plot.
+    member_order : list of str
+        Order of the model panels.
+    hatch_threshold : float or xr.DataArray, optional
+        Hatch differences whose magnitude exceeds this value (e.g., a
+        plausible range from internal variability + observational uncertainty).
+        None (default) disables hatching.
+    obs_panel_label : str
+        Title of the observation panel.
+    diff_levels, obs_levels : array-like
+        Contour levels (and colorbar range) for the difference panels and the
+        observation panel. Values above the top observation level are colored
+        with the top color (extend='max').
+    error_metric : {None, 'mae'}
+        If 'mae', write each model's mean absolute error relative to obs_cli
+        (percentage points, shown to one decimal) in the top right of its
+        panel. None (default) shows nothing.
+
+    Returns
+    -------
+    xarray.plot.FacetGrid
+    """
+    import cartopy.crs as ccrs
+    import cartopy.feature as cfeature
+    import cmocean as cmo
+
+    obs_month = obs_cli.sel(month=month)
+    diff_array = (model_cli_em.sel(month=month) - obs_month).reindex(member_id=member_order)
+    full_array = xr.concat([diff_array, (obs_month * np.nan).assign_coords({'member_id': obs_panel_label})],
+                           'member_id')
+    p = full_array.plot.contourf(x="x", y="y", col='member_id', col_wrap=3,
+                                 subplot_kws={"projection": ccrs.LambertAzimuthalEqualArea(0, 90)},
+                                 levels=diff_levels, cmap=cmo.cm.balance_r,
+                                 cbar_kwargs={"shrink": 0.7, "aspect": 30, "pad": 0.02})
+    p.cbar.set_label("Melt pond concentration difference [%; model - obs]", fontsize=14)
+    p.cbar.ax.tick_params(labelsize=14)
+
+    for ax, member_id in zip(p.axs.flat, p.col_names):
+        if member_id != obs_panel_label:
+            if hatch_threshold is not None:
+                diff = diff_array.sel(member_id=member_id)
+                hatch_data = diff.where(np.abs(diff) > hatch_threshold)
+                cs = ax.contourf(
+                    hatch_data["x"], hatch_data["y"], hatch_data,
+                    levels=[-1e9, -8, 0, 8, 1e9],
+                    colors='none',
+                    hatches=['///', None, None, '///'],
+                )
+                cs.set_edgecolor('k')
+                cs.set_linewidth(0)
+        else:
+            # extend='max' colors values above the top level instead of leaving them blank
+            im = ax.contourf(obs_month["x"], obs_month["y"], obs_month,
+                             levels=obs_levels, cmap=cmo.cm.haline, extend='max')
+            cbar = p.fig.colorbar(im, ax=ax, orientation='vertical', fraction=0.046, pad=0.04)
+            cbar.set_label("Melt pond concentration [%]", fontsize=14)
+
+    for ax in p.axs.flat:
+        ax.coastlines(resolution='50m', color='black', zorder=10)
+        ax.add_feature(cfeature.LAND, color='0.95', zorder=1)
+        ax.set_extent(list(extent), crs=ccrs.PlateCarree())
+
+    p.fig.text(0, 0.5, 'Level ice', va='center', rotation=90, size=15)
+    p.fig.text(0, 0.825, 'Topographic', va='center', rotation=90, size=15)
+
+    if error_metric is not None:
+        if error_metric != 'mae':
+            raise ValueError(f"error_metric must be None or 'mae', got {error_metric!r}")
+        err_fmt, err_unit = '.1f', ' pp'
+        err_vals = mae(model_cli_em.sel(month=month), obs_month).reindex(member_id=member_order)
+
+    for ax, label in zip(p.axs.flat, p.col_names):
+        ax.set_title(label, fontsize=15)
+        if error_metric is not None and label != obs_panel_label:
+            ax.text(0.98, 0.98, f"{error_metric.upper()} = {float(err_vals.sel(member_id=label)):{err_fmt}}{err_unit}",
+                    transform=ax.transAxes, ha='right', va='top', fontsize=13,
+                    zorder=20, bbox=dict(facecolor='white', edgecolor='none', alpha=0.7, pad=1.5))
+    return p
 
 def plot_bootstrap_slope_grid(
     boot_slope,
@@ -1368,8 +1713,84 @@ def plot_bias_histogram(var_neg, var_pos, simpconc_diff, month, models, bins, xl
 
 
 def scale_coords_to_meters(ds):
-    """Scale x/y projection coordinates from km to m if needed."""
+    """Scale x/y projection coordinates from km to m if needed.
+
+    Sets the units attribute to 'm' afterwards so that calling this twice
+    (e.g., re-running a notebook cell) does not scale the coordinates again.
+    """
     if getattr(ds.x, 'units', 'km') == 'km':
         ds['x'] = ds['x'] * 1000
         ds['y'] = ds['y'] * 1000
+        ds['x'].attrs['units'] = 'm'
+        ds['y'].attrs['units'] = 'm'
     return ds
+
+
+def fill_nan(da, size=3, min_valid=6, iterations=1, mask=None):
+    """Fill NaNs with the mean of valid neighbours in a size x size window
+    (like xESMF skipna=True; min_valid plays the role of na_thres).
+    Only NaN cells are changed; valid values are left untouched."""
+    out = da
+    for _ in range(iterations):
+        smoothed = out.rolling(x=size, y=size, center=True, min_periods=min_valid).mean()
+        filled = out.fillna(smoothed)
+        out = filled if mask is None else out.where(~mask | out.notnull(), filled)
+    return out
+
+
+def save_prep(obj, name, out_dir='files/prep', float32=True, complevel=4):
+    """Save a prepared DataArray/Dataset to a compressed netCDF file.
+
+    Non-index coordinates (e.g. 2D lon/lat) are dropped to keep files small.
+    Floating-point variables are stored as float32 by default (halves the size;
+    differences from float64 are far below anything visible in the figures).
+
+    Parameters
+    ----------
+    obj : xr.DataArray or xr.Dataset
+    name : str
+        File name without extension; a DataArray without a name is saved under this name.
+    out_dir : str
+        Output directory (created if needed).
+
+    Returns
+    -------
+    path : str
+    size_mb : float
+        File size on disk in MB.
+    """
+    import os
+    os.makedirs(out_dir, exist_ok=True)
+    ds = obj.to_dataset(name=obj.name or name) if isinstance(obj, xr.DataArray) else obj
+    ds = ds.reset_coords(drop=True)
+    encoding = {}
+    for v in ds.data_vars:
+        enc = {'zlib': True, 'complevel': complevel}
+        if float32 and np.issubdtype(ds[v].dtype, np.floating):
+            enc['dtype'] = 'float32'
+        encoding[v] = enc
+    path = os.path.join(out_dir, f'{name}.nc')
+    ds.to_netcdf(path, encoding=encoding)
+    return path, os.path.getsize(path) / 1e6
+
+
+def save_figure(name, fig=None, save=True, out_dir='figures', dpi=300):
+    """Save a figure as PNG (at `dpi`) and PDF in out_dir, both with bbox_inches='tight'.
+
+    Parameters
+    ----------
+    name : str
+        File name without extension.
+    fig : matplotlib.figure.Figure, optional
+        Figure to save; defaults to the current figure (plt.gcf()).
+    save : bool
+        If False, nothing is saved (lets a notebook-level SAVE_FIGS flag switch saving off).
+    """
+    if not save:
+        return
+    import os
+    import matplotlib.pyplot as plt
+    fig = plt.gcf() if fig is None else fig
+    os.makedirs(out_dir, exist_ok=True)
+    fig.savefig(os.path.join(out_dir, f'{name}.png'), dpi=dpi, bbox_inches='tight')
+    fig.savefig(os.path.join(out_dir, f'{name}.pdf'), bbox_inches='tight')

@@ -20,6 +20,8 @@ figures/*.pdf
 
 # Paper draft — not tracked in repo
 melt_ponds_paper.pdf
+CMIP6_MeltPondComparisons_manuscript.pdf
+CMIP6_MeltPondComparisons_manuscript-si.pdf
 
 # Personal Claude Code instructions — not tracked in repo
 CLAUDE.md

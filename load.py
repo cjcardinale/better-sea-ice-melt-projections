@@ -8,22 +8,19 @@ from intake_esm import DerivedVariableRegistry
 import regionmask
 import numpy as np
 import pandas as pd
-from dask import delayed,compute
+from dask import delayed
 from tqdm.auto import tqdm
 import geopandas as gp
-from xmip.preprocessing import rename_cmip6, promote_empty_dims, broadcast_lonlat, replace_x_y_nominal_lat_lon, combined_preprocessing, correct_lon, parse_lon_lat_bounds, correct_coordinates, maybe_convert_bounds_to_vertex, maybe_convert_vertex_to_bounds, sort_vertex_order, fix_metadata, correct_units
+# parse_lon_lat_bounds and correct_units are only used in commented-out lines in complete_preprocessing
+from xmip.preprocessing import rename_cmip6, promote_empty_dims, broadcast_lonlat, correct_lon, parse_lon_lat_bounds, correct_coordinates, maybe_convert_bounds_to_vertex, maybe_convert_vertex_to_bounds, sort_vertex_order, fix_metadata, correct_units
 from importlib.resources import files
 import os
 import warnings
-from pyesgf.search import SearchConnection
 warnings.filterwarnings('ignore')
 from functions import add_corners
-from io import StringIO
-import sys
 from copy import deepcopy
 from pyproj import Geod
 from scipy.interpolate import griddata
-from dask.diagnostics import ProgressBar
 import intake_esgf
 import glob
 #intake_esgf.conf.set(all_indices=True)
@@ -46,10 +43,8 @@ from collections import ChainMap, defaultdict
 import cftime
 from urllib.parse import urlparse
 import requests
-import tempfile
 import time
 import random
-import xml.etree.ElementTree as ET
 
 # THREDDS OPeNDAP endpoint for CESM2-LE ice monthly time-series files
 _CESM2LE_THREDDS_BASE = "https://tds.gdex.ucar.edu/thredds"
@@ -159,77 +154,6 @@ NH_seaice_regions = gp.read_file(data_path('NSIDC-0780_SeaIceRegions_NH_v1.0.shp
 SH_seaice_regions =gp.read_file(data_path('NSIDC-0780_SeaIceRegions_SH-NASA_v1.0.shp'))
 ATL20_area_NH = xr.open_dataset(data_path('NSIDC0771_CellArea_PS_N25km_v1.0.nc')).cell_area
 ATL20_area_SH = xr.open_dataset(data_path('NSIDC0771_CellArea_PS_S25km_v1.0.nc')).cell_area
-
-def convert_time_old(ds):
-    try:
-        exp_id = ds.attrs.get("intake_esm_attrs:experiment_id") or ds.attrs.get("experiment_id")
-        table_id = ds.attrs.get("table_id")
-
-        # Apply time slicing only if it makes sense
-        if exp_id == "historical":
-            ds = ds.sel(time=slice("1850-01", "2014-12"))
-        elif exp_id == "hist-1950":
-            sds = ds.sel(time=slice("1950-01", "2014-12"))
-        elif exp_id:
-            ds = ds.sel(time=slice("2015-01", "2100-12"))
-
-        # Fix time formatting
-        if "time" in ds.coords:
-            if table_id == "SIday":
-                ds["time"] = pd.to_datetime(ds.time.dt.strftime("%Y-%m-%d").values)
-            elif table_id == "SImon":
-                ds["time"] = pd.to_datetime(ds.time.dt.strftime("%Y-%m").values)
-
-        # Drop duplicate timestamps
-        ds = ds.drop_duplicates("time", keep="first")
-        return ds
-
-    except Exception as e:
-        #print(f"[convert_time] ⚠️ Error: {e}")
-        return ds
-
-def convert_time2_old(ds):
-    try:
-        exp_id = ds.attrs.get("intake_esm_attrs:experiment_id") or ds.attrs.get("experiment_id")
-
-        if "time" in ds.coords:
-            time_vals = ds.time.values
-
-            # ✅ Convert time to datetime64 if needed
-            if not np.issubdtype(time_vals.dtype, np.datetime64):
-                time_vals = pd.to_datetime(time_vals)
-
-            # ✅ Infer frequency
-            inferred_freq = pd.infer_freq(time_vals[:5])  # use first few values
-
-            if inferred_freq is not None:
-                if inferred_freq.startswith("M"):  # monthly
-                    time_vals = pd.to_datetime(time_vals).to_period("M").to_timestamp()
-                elif inferred_freq.startswith("D"):  # daily
-                    time_vals = pd.to_datetime(time_vals).to_period("D").to_timestamp()
-                else:
-                    # fallback: no adjustment
-                    time_vals = pd.to_datetime(time_vals)
-
-            ds["time"] = ("time", time_vals)
-
-            # ✅ Time slicing by experiment
-            if exp_id == "historical":
-                ds = ds.sel(time=slice("1850-01", "2014-12"))
-            elif exp_id == "hist-1950":
-                ds = ds.sel(time=slice("1950-01", "2014-12"))
-            elif exp_id:
-                ds = ds.sel(time=slice("2015-01", "2100-12"))
-
-            # ✅ Drop duplicate time entries
-            ds = ds.drop_duplicates("time", keep="first")
-
-        return ds
-
-    except Exception as e:
-        #print(f"[convert_time] ⚠️ Error: {e}")
-        return ds
-
 
 def sanitize_time(ds):
     """
@@ -404,8 +328,6 @@ def filter_missing(sub_df,missing):
     return not merged.empty
 
 from typing import Optional, Dict, Callable
-from itertools import chain
-from pathlib import Path
 
 import re
 from datetime import datetime
@@ -503,13 +425,84 @@ def _extract_urls_from_file_info(catalog, verbose=True):
     )
     return out
 
-LOCAL_ESGF_CACHE = os.path.expanduser("~/.esgf_manual")
+# Where ESGF files are downloaded. Defaults to /tmp/esgf_manual (local disk, cleared on server
+# restart; use clear_esgf_cache() once outputs are saved). Set the ESGF_CACHE_DIR environment
+# variable before importing load.py to use another location (e.g. ~/.esgf_manual to keep
+# downloads across sessions).
+LOCAL_ESGF_CACHE = os.path.expanduser(os.environ.get("ESGF_CACHE_DIR", "/tmp/esgf_manual"))
 
 def _local_cache_path(url):
+    """Path under LOCAL_ESGF_CACHE where the file at url is downloaded."""
     rel = urlparse(url).path.lstrip("/")
     rel = rel.replace("thredds/fileServer/", "")
     rel = rel.replace("thredds/dodsC/", "")
+    rel = rel.replace("css03_data/", "")
     return os.path.join(LOCAL_ESGF_CACHE, rel)
+
+# Set by clear_esgf_cache() below; read by the IPython display hook installed just
+# below it to add a hint alongside a FileNotFoundError that names a path under
+# LOCAL_ESGF_CACHE, explaining *why* the file is gone instead of leaving a bare
+# "No such file or directory" traceback.
+_esgf_cache_cleared_at = None
+
+def clear_esgf_cache():
+    """Delete the raw ESGF downloads under LOCAL_ESGF_CACHE (by default /tmp, which has
+    limited space) — call once the outputs for a model have been saved.
+
+    Any CMIP6_* dataset built before this call is a lazy dask/xarray object that
+    still points at the now-deleted local files — reusing it afterward (re-running a
+    save/diagnostic cell without first re-running the CMIP6(...).load_data() cells)
+    will hit a FileNotFoundError with an added hint (see _install_stale_cache_hint)
+    instead of a bare traceback.
+    """
+    import shutil
+    global _esgf_cache_cleared_at
+    if os.path.isdir(LOCAL_ESGF_CACHE):
+        size_gb = sum(
+            os.path.getsize(os.path.join(dirpath, f))
+            for dirpath, _, filenames in os.walk(LOCAL_ESGF_CACHE)
+            for f in filenames
+        ) / 1e9
+        shutil.rmtree(LOCAL_ESGF_CACHE)
+        print(f"Cleared {size_gb:.2f} GB from {LOCAL_ESGF_CACHE}")
+    else:
+        print(f"{LOCAL_ESGF_CACHE} does not exist — nothing to clear")
+    _esgf_cache_cleared_at = datetime.now()
+
+def _install_stale_cache_hint():
+    """In a Jupyter/IPython session, print an explanatory hint alongside (not instead
+    of) the normal traceback whenever a FileNotFoundError under LOCAL_ESGF_CACHE
+    surfaces after clear_esgf_cache() has run. Deliberately does NOT monkeypatch
+    netCDF4/xarray internals — netCDF4.Dataset is a Cython extension type, so its
+    __init__ can't be reassigned in place, and even a subclass-swap risks breaking
+    xarray's internal `type(manager) is netCDF4.Dataset` checks used for multi-group
+    files. IPython's set_custom_exc only changes how the exception is *displayed*, so
+    it can't introduce that kind of regression."""
+    try:
+        from IPython import get_ipython
+    except ImportError:
+        return
+    shell = get_ipython()
+    if shell is None:
+        return
+
+    def _handler(shell, etype, evalue, tb, tb_offset=None):
+        """Show the normal traceback, then the stale-cache hint if the error names a file in
+        LOCAL_ESGF_CACHE.
+        """
+        shell.showtraceback((etype, evalue, tb), tb_offset=tb_offset)
+        if _esgf_cache_cleared_at is not None and LOCAL_ESGF_CACHE in str(evalue):
+            print(
+                f"\n[hint] {LOCAL_ESGF_CACHE} was cleared by clear_esgf_cache() at "
+                f"{_esgf_cache_cleared_at:%Y-%m-%d %H:%M:%S}. The CMIP6_* dataset you're "
+                "touching was built before that call, so it's now stale (it lazily points "
+                "at a deleted file). Re-run the CMIP6(...).load_data() cells for this "
+                "model to rebuild it before reading/saving it again."
+            )
+
+    shell.set_custom_exc((FileNotFoundError,), _handler)
+
+_install_stale_cache_hint()
 
 def _open_local_dataset(local_path, chunks=None, engine=None, drop_variables=None, **kwargs):
     return xr.open_dataset(
@@ -631,8 +624,23 @@ def load_from_catalog(
     verbose: bool = True,
     esgf_url=None,
     n_retries: int = 4,
+    end_year: Optional[int] = None,
     **kwargs
 ):
+    """Open every file in an intake-esgf catalog; returns one Dataset per ensemble member
+    (None if nothing loaded).
+
+    Replicas of each file are tried in turn until one opens; files are concatenated over time per
+    variable, and variables merged per member. preprocess and postprocess are applied to each file.
+
+    prefer_opendap=False (default) downloads each file (HTTP, /thredds/fileServer/) to
+    LOCAL_ESGF_CACHE and only streams it with OPeNDAP (/thredds/dodsC/) if every download fails.
+    prefer_opendap=True tries OPeNDAP first (nothing is downloaded, and only the data that is
+    computed is transferred) and falls back to downloading.
+    end_year drops files that start after that year; max_files caps the number of URLs tried.
+    parallel, combine, concat_dim, combine_by_coords_kwargs, combine_method and esgf_url are
+    accepted but not used.
+    """
     try:
         urls = _extract_urls_from_file_info(catalog, verbose=verbose)
 
@@ -646,7 +654,19 @@ def load_from_catalog(
             urls = urls[:max_files]
 
         variant_pat = re.compile(r'_(r\d+i\d+p\d+f\d+)_')
-        ym_pat = re.compile(r'_(\d{6})-\d{6}')
+        # start date as YYYYMM, from YYYYMM (mon), YYYYMMDD (day) or YYYYMMDDhhmm (sub-daily) stamps
+        ym_pat = re.compile(r'_(\d{6})\d{0,6}-\d{6,12}')
+
+        if end_year:
+            def _keep(u):
+                """False if the file starts after end_year."""
+                m2 = ym_pat.search(u)
+                return not (m2 and int(m2.group(1)[:4]) > end_year)
+            urls = [u for u in urls if _keep(u)]
+            if verbose:
+                print(f"Candidate ESGF URLs after end_year filtering: {len(urls)}")
+            if not urls:
+                return None
 
         def get_variant(fname):
             m = variant_pat.search(fname)
@@ -681,6 +701,9 @@ def load_from_catalog(
                 time_dsets = []
 
                 for logical_file, candidates in sorted(file_groups.items(), key=lambda kv: start_ym(kv[0])):
+                    if prefer_opendap:
+                        # stable sort: OPeNDAP replicas first, downloads kept as the fallback
+                        candidates = sorted(candidates, key=lambda u: 0 if "/thredds/dodsC/" in u else 1)
                     ds = None
                     for url in candidates:
                         try:
@@ -749,7 +772,7 @@ def load_first_valid_entry(catalog):
 class CMIP6():
     def __init__(self, variable, experiment_id, compare_exp=None, source_id='all', sector_mean=None,sector_sum=None, members=None,time_chunks=None,
                  grid_label=['gn'], new_grid=None, method='conservative_normed',client=False,sic_mask=None,verbose=False,skip_sids=None,table_id=None,
-                 esgf_url='https://esgf-node.llnl.gov/esg-search',
+                 esgf_url='https://esgf-node.ornl.gov/esg-search', prefer_opendap=False, end_year=None,
                  cat_url="https://cmip6-pds.s3.amazonaws.com/pangeo-cmip6.json",
                  cat_url2="https://storage.googleapis.com/cmip6/cmip6-pgf-ingestion-test/catalog/catalog.json"):
         self.variable = variable
@@ -797,6 +820,10 @@ class CMIP6():
         self.col = intake.open_esm_datastore(cat_url,registry=dvr)
         self.col2 = intake.open_esm_datastore(cat_url2,registry=dvr)
         self.esgf_url = esgf_url
+        # ESGF only (the cloud catalog is always streamed): prefer_opendap streams files with
+        # OPeNDAP instead of downloading them first; end_year skips files that start after that year
+        self.prefer_opendap = prefer_opendap
+        self.end_year = end_year
         self.col_esgf = ESGFCatalog()
             
     def _get_cat(self,vids,tid,grid,detailed=False):
@@ -853,25 +880,25 @@ class CMIP6():
         ##it would take too much effort to make this work with compare_exp, so I think I will remove it as an argument–
         ##I don't make use of it anyway!
         try:
-            cat_esgf_tgt = ESGFCatalog().search(**args,variable_id=vids_tgt_esgf,quiet=True).remove_incomplete(
+            cat_esgf_tgt = ESGFCatalog().search(**args,project='CMIP6',variable_id=vids_tgt_esgf,quiet=True).remove_incomplete(
                 complete=lambda sub_df: require_all(sub_df, exp=self.experiment_id, var=vids_tgt_esgf))
         except (NoSearchResults, SearchAPIError) as e:
             cat_esgf_tgt = ESGFCatalog().search(
-                experiment_id='historical',source_id='CESM2',variable_id='siconc',quiet=True).remove_incomplete(
+                experiment_id='historical',project='CMIP6',source_id='CESM2',variable_id='siconc',quiet=True).remove_incomplete(
                 complete=lambda sub_df: require_all(sub_df, exp='ssp245', var=vids_tgt_esgf))
         try:
-            cat_esgf_awgt = ESGFCatalog().search(**args,variable_id=vids_awgt_esgf,quiet=True).remove_incomplete(
+            cat_esgf_awgt = ESGFCatalog().search(**args,project='CMIP6',variable_id=vids_awgt_esgf,quiet=True).remove_incomplete(
                 complete=lambda sub_df: require_all(sub_df, exp=self.experiment_id, var=vids_awgt_esgf))
         except (NoSearchResults, SearchAPIError) as e:
             cat_esgf_awgt = ESGFCatalog().search(
-                experiment_id='historical',source_id='CESM2',variable_id='siconc',quiet=True).remove_incomplete(
+                experiment_id='historical',project='CMIP6',source_id='CESM2',variable_id='siconc',quiet=True).remove_incomplete(
                 complete=lambda sub_df: require_all(sub_df, exp='ssp245', var=vids_tgt_esgf))
         try:
-            cat_esgf_aswgt = ESGFCatalog().search(**args,variable_id=vids['aswgt'],quiet=True).remove_incomplete(
+            cat_esgf_aswgt = ESGFCatalog().search(**args,project='CMIP6',variable_id=vids['aswgt'],quiet=True).remove_incomplete(
                 complete=lambda sub_df: require_all(sub_df, exp=self.experiment_id, var=vids['aswgt']))
         except (NoSearchResults, SearchAPIError) as e:
             cat_esgf_aswgt = ESGFCatalog().search(
-                experiment_id='historical',source_id='CESM2',variable_id='siconc',quiet=True).remove_incomplete(
+                experiment_id='historical',project='CMIP6',source_id='CESM2',variable_id='siconc',quiet=True).remove_incomplete(
                 complete=lambda sub_df: require_all(sub_df, exp='ssp245', var=vids_tgt_esgf))
             
         cat_esgf = {'tgt':cat_esgf_tgt,'awgt':cat_esgf_awgt,'aswgt':cat_esgf_aswgt}
@@ -1108,7 +1135,7 @@ class CMIP6():
             return area
 
         try:
-            area_subset = ESGFCatalog().search(source_id=sid,variable_id='areacello',grid_label=grid,quiet=True)
+            area_subset = ESGFCatalog().search(source_id=sid,project='CMIP6',variable_id='areacello',grid_label=grid,quiet=True)
             area = load_first_valid_entry(area_subset)
             if bool(area):
                 area = complete_preprocessing(area)
@@ -1138,12 +1165,12 @@ class CMIP6():
         if bool(ocean_dict):
             ocean = ocean_dict[list(ocean_dict.keys())[0]].squeeze()
             if 'sftlf' in ocean.data_vars:
-                ocean.rename({'sftlf':'sftof'})
+                ocean = ocean.rename({'sftlf':'sftof'})
                 ocean = (100-ocean)*100
             return ocean.drop_vars(['member_id','dcpp_init_year'], errors="ignore")
 
         try:
-            ocean_subset = ESGFCatalog().search(source_id=sid,variable_id='sftof',grid_label=grid,quiet=True)
+            ocean_subset = ESGFCatalog().search(source_id=sid,project='CMIP6',variable_id='sftof',grid_label=grid,quiet=True)
             ocean = load_first_valid_entry(ocean_subset)
             if bool(ocean):
                 ocean = complete_preprocessing(ocean)
@@ -1238,53 +1265,6 @@ class CMIP6():
             weighted_sum = (ds_subset*weight).sum(['x', 'y'],min_count=1)*10**-12
             return weighted_sum
     
-    def _regrid_old(self,ds,sid,new_grid=None):
-        unstr_sids = ['ICON-ESM-LR','AWI-CM-1-1-MR', 'AWI-ESM-1-1-LR']
-        if sid not in unstr_sids:
-            if ds.lon.isel(x=0).mean()==360 and ds.lon.isel(x=1).mean()==1.:
-                ds = ds.roll(x=-1,roll_coords=True)
-        if self.new_grid == None:
-            ds_out=new_grid
-        else:
-            ds_out=self.new_grid
-        #if 'member_id' in ds.mask.dims:
-        #    ds['mask'] = ds.mask.isel(member_id=0)
-        if self.method=='bilinear' and sid not in unstr_sids:
-            ds['mask'] = ds.mask.where(ds.mask>0)
-            ds['mask'].loc[dict(y=ds['mask'].y[-1])] = ds['mask'].loc[dict(y=ds['mask'].y[-1])].fillna(0)
-            extrap_method='inverse_dist'
-        #   extrap_method="nearest_s2d"
-            locstream_in=False
-            skipna=False
-            method = self.method
-        elif self.method in ['conservative_normed','conservative'] and sid not in unstr_sids:
-            if (ds.lon_b==180).sum()>ds.y.size:
-                #for some reason land masks as 180 here so we need to
-                #redo lon_b and lat_b with unmasked lon/lat coords for accurate regridding
-                ds = add_corners(ds.drop_vars(['lon_b','lat_b']))
-            locstream_in=False
-            skipna=True
-            extrap_method=None
-            method = self.method
-        elif sid in unstr_sids:
-            #unstructered grids can only be regridded using nearest_s2d
-            method = 'nearest_s2d'
-            locstream_in=True
-            skipna=True
-            extrap_method=None
-        else:
-            locstream_in=False
-            extrap_method=None
-            skipna=True
-            method =self.method
-        if ds.mask.shape != ds.lon.shape:
-            ds['mask'] = ds.mask.transpose('x','y')
-        regridder = xe.Regridder(ds, ds_out, method
-                                 ,ignore_degenerate=True,extrap_method=extrap_method,periodic=True,locstream_in=locstream_in)
-        ds_new = regridder(ds,skipna=skipna)
-        #return ds_new.where(ds_new.mask).chunk({'y':ds_new.y.size,'x':ds_new.x.size})
-        return ds_new.where(ds_new.mask)
-
     def _regrid(self, ds, sid, new_grid=None):
         unstr_sids = ['ICON-ESM-LR','AWI-CM-1-1-MR', 'AWI-ESM-1-1-LR']
         is_tas_like = self.variable in ["tas", "ts"]
@@ -1577,9 +1557,10 @@ class CMIP6():
                             chunks = {'time':self.chunks},
                             preprocess=complete_preprocessing,
                             postprocess=self._postprocessing,
-                            prefer_opendap=False,
+                            prefer_opendap=self.prefer_opendap,
                             combine_method='manual',
-                            esgf_url = self.esgf_url
+                            esgf_url = self.esgf_url,
+                            end_year=self.end_year
                         )
                         #dsets = list(map(self._postprocessing,dsets))
                         dsets = list(map(self._remove_vars,dsets))
@@ -1716,8 +1697,9 @@ class CMIP6():
                             chunks = {'time':self.chunks},
                             preprocess=complete_preprocessing,
                             postprocess=self._postprocessing,
-                            prefer_opendap=False,
-                            combine_method='manual')
+                            prefer_opendap=self.prefer_opendap,
+                            combine_method='manual',
+                            end_year=self.end_year)
                         #dsets = list(map(self._postprocessing,dsets))
                         dsets = list(map(self._remove_vars,dsets))
                         try:
@@ -1728,7 +1710,7 @@ class CMIP6():
                             dsets = [xr.combine_nested([ds for ds in dsets if ds.experiment_id.values[0]==exp],'member_id'
                                 ,coords='minimal',data_vars='minimal',compat='override',combine_attrs='override') 
                                 for exp in self.experiment_id]
-                        if self.variable in ['sifb_d','sifb_d2','sifb_d3','sithick_d','rhoi','rhoi2']:
+                        if self.variable in ['sifb_d','sifb_d2','sifb_d3','sit_d','rhoi','rhoi2']:
                         #    if any(var not in dsets[0].data_vars for var in vars): ###no longer needed (I think), but needs to be revised if needed
                         #        if self.verbose==True:
                         #            print('Warning: {} not loaded from {}'.format(vids['awgt'],sid))
@@ -1841,7 +1823,7 @@ class CMIP6():
                     if sid in self.skip_sids:
                         continue
                     try:
-                        subset = cat_esgf['aswgt'].clone().search(**ChainMap({'source_id':sid}, cat_esgf['awgt'].last_search),quiet=True
+                        subset = cat_esgf['aswgt'].clone().search(**ChainMap({'source_id':sid}, cat_esgf['aswgt'].last_search),quiet=True
                                                                ).remove_incomplete(complete=lambda sub_df: filter_missing(sub_df, missing=cat_esgf['aswgt'].df))
                         if self.members=='first':
                             subset.remove_ensembles()
@@ -1854,9 +1836,10 @@ class CMIP6():
                             chunks = {'time':self.chunks},
                             preprocess=complete_preprocessing,
                             postprocess=self._postprocessing,
-                            prefer_opendap=False,
+                            prefer_opendap=self.prefer_opendap,
                             combine_method='manual',
-                            esgf_url = self.esgf_url
+                            esgf_url = self.esgf_url,
+                            end_year=self.end_year
                         )
                         #dsets = list(map(self._postprocessing,dsets))
                         dsets = list(map(self._remove_vars,dsets))
