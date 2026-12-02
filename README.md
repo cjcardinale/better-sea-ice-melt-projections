@@ -81,7 +81,6 @@ Core data loading module. Key components:
 - **`CESM` class** — specialized loader for CESM2 Large Ensemble data, either from CryoCloud shared storage or streamed via THREDDS OPeNDAP (`opendap_experiment`, `opendap_time_range`).
 - **Derived variable registry** — computes additional variables on-the-fly: sea ice freeboard (`sifb_d`, `sifb_d2`, `sifb_d3`), true ice thickness (`sit_d`), and ice density (`rhoi`, `rhoi2`).
 - **Grid references** — pre-loaded OSISAF EASE2 NH/SH grids, ATL20 polar stereographic grids, NSIDC sea ice regions, and NSIDC cell-area files.
-- **`interpolate_na`** — fills NaN values along a dimension using nearest-neighbor or linear interpolation via `scipy.griddata`.
 - **`calc_areacello`** — computes grid cell areas from lat/lon corner coordinates.
 
 ### `functions.py`

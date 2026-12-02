@@ -20,7 +20,6 @@ warnings.filterwarnings('ignore')
 from functions import add_corners
 from copy import deepcopy
 from pyproj import Geod
-from scipy.interpolate import griddata
 import intake_esgf
 import glob
 #intake_esgf.conf.set(all_indices=True)
@@ -52,39 +51,6 @@ _CESM2LE_THREDDS_PATH = "/files/d651056/CESM2-LE/ice/proc/tseries/month_1"
 
 # Session-level cache for THREDDS HTML catalog pages (keyed by URL)
 _THREDDS_CATALOG_CACHE: dict = {}
-
-def _griddata(arr, xi, method: str):
-    ar1d = arr.ravel()
-    valid = np.isfinite(ar1d)
-    if valid.all():
-        return arr
-    return griddata(
-        points=tuple(x[valid] for x in xi),
-        values=ar1d[valid],
-        xi=xi,
-        method=method,
-        fill_value=np.nan,
-    ).reshape(arr.shape)
-def interpolate_na(da, dim, method="nearest", use_coordinates=True, keep_attrs=True):
-    # Create points only once.
-    if use_coordinates:
-        coords = [da.coords[d] for d in dim]
-    else:
-        coords = [np.arange(da.sizes[d]) for d in dim]
-
-    xi = tuple(x.ravel() for x in np.meshgrid(*coords, indexing="ij"))
-    arr = xr.apply_ufunc(
-        _griddata,
-        da,
-        input_core_dims=[dim],
-        output_core_dims=[dim],
-        #output_dtypes=[da.dtype],
-        dask="parallelized",
-        vectorize=False,
-        keep_attrs=keep_attrs,
-        kwargs={"xi": xi, "method": method},
-    ).transpose(*da.dims)
-    return arr
 
 dvr = DerivedVariableRegistry()
 @dvr.register(variable='sifb_d', query={'variable_id': ['sithick','sisnthick','siconc']})
@@ -1431,8 +1397,6 @@ class CMIP6():
                             ds_new = self._regrid(ds,sid)
                             if self.sic_mask!=None and isinstance(self.new_grid,xr.Dataset):
                                 sic = ds_new['siconc']/100
-                                #if sid=='UKESM1-0-LL':
-                                #    ds_new = interpolate_na(ds_new, ["y", "x"], method="linear")
                                 ds_new = ds_new.where(sic>self.sic_mask)
                             ds_new = self._remove_vars(ds_new)
                             datasets.append(ds_new[vids['tgt'][0]])
