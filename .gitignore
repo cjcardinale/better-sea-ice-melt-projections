@@ -1,0 +1,27 @@
+# jupytext py:percent mirrors — local editing copies paired to the tracked .ipynb files.
+# Only the .ipynb is the source of truth in this repo; these are regenerated via `jupytext --sync`.
+CESM_load.py
+CMIP6_load.py
+CMIP6_MPD2_comp_figures.py
+Obs_load.py
+Obs_melt_comp_figures.py
+
+# Jupyter/Python artifacts
+.ipynb_checkpoints/
+__pycache__/
+
+# Out-of-scope / large local-only directories
+extra_figures/
+extra_notebooks/
+extra_scripts/
+
+# Vector-format figure duplicates — only PNGs are tracked
+figures/*.pdf
+
+# Paper draft — not tracked in repo
+melt_ponds_paper.pdf
+CMIP6_MeltPondComparisons_manuscript.pdf
+CMIP6_MeltPondComparisons_manuscript-si.pdf
+
+# Personal Claude Code instructions — not tracked in repo
+CLAUDE.md
