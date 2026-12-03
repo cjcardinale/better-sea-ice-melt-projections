@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the article below."
+title: "Reproducing Figures from Regional Biases in Arctic Melt Ponds Between CMIP6 Models and Satellite Observations"
+type: software
+version: "1.0"
+date-released: "2026-12-03"
+license: MIT
+repository-code: "https://github.com/cjcardinale/better-sea-ice-melt-projections"
+abstract: "Data loading, processing, analysis and figure generation code used to compare Arctic melt pond concentrations from six CMIP6 models against Melt Pond Detection Algorithm version 2 (MPD2) satellite observations from Sentinel-3 OLCI for 2017-2025."
+authors:
+  - family-names: Cardinale
+    given-names: Christopher J.
+    affiliation: "Earth System Science Interdisciplinary Center (ESSIC), University of Maryland, College Park"
+  - family-names: Smith
+    given-names: Madison M.
+    affiliation: "Woods Hole Oceanographic Institution"
+  - family-names: Petty
+    given-names: Alek A.
+    affiliation: "Earth System Science Interdisciplinary Center (ESSIC), University of Maryland, College Park"
+preferred-citation:
+  type: article
+  status: preprint
+  authors:
+    - family-names: Smith
+      given-names: Madison M.
+    - family-names: Cardinale
+      given-names: Christopher J.
+    - family-names: Petty
+      given-names: Alek A.
+    - family-names: Niehaus
+      given-names: Hannah
+  title: "Regional Biases in Arctic Melt Ponds Between CMIP6 Models and Satellite Observations"
+  journal: "ESS Open Archive"
+  year: 2026
+  doi: "10.22541/essoar.15001935/v1"
+  notes: "Submitted to JGR: Oceans."
