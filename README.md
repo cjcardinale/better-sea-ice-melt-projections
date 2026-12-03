@@ -1,4 +1,4 @@
-# Regional Biases in Arctic Melt Ponds Between CMIP6 Models and Satellite Observations
+# Reproducing Figures from Regional Biases in Arctic Melt Ponds Between CMIP6 Models and Satellite Observations
 
 Code repository for the paper:
 
