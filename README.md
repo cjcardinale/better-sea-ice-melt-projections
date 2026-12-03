@@ -1,5 +1,7 @@
 # Reproducing Figures from Regional Biases in Arctic Melt Ponds Between CMIP6 Models and Satellite Observations
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24786102.svg)](https://doi.org/10.5281/zenodo.24786102)
+
 Code repository for the paper:
 
 > Smith, M. M., Cardinale, C. J., Petty, A. A., & Niehaus, H. (2026). *Regional Biases in Arctic Melt Ponds Between CMIP6 Models and Satellite Observations*. Submitted to *JGR: Oceans*. Preprint: ESS Open Archive, https://doi.org/10.22541/essoar.15001935/v1
